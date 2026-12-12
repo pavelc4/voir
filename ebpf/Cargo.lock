@@ -242,7 +242,12 @@ name = "voir-ebpf"
 version = "0.1.0"
 dependencies = [
  "aya-ebpf",
+ "voir-wire",
 ]
+
+[[package]]
+name = "voir-wire"
+version = "0.1.0"
 
 [[package]]
 name = "which"

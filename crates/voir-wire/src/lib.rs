@@ -32,6 +32,19 @@ pub const SWITCH_STATE_MASK: u64 = 0x1ff;
 /// The preemption marker, exclusive of all other reported state bits.
 pub const SWITCH_PREEMPTED: u64 = 0x100;
 
+/// Offsets for the `sched_switch` adapter; validate the tracefs format before use.
+pub const SWITCH_PREV_TID_OFFSET: usize = 24;
+pub const SWITCH_PREV_STATE_OFFSET: usize = 32;
+pub const SWITCH_NEXT_TID_OFFSET: usize = 56;
+
+/// Indices in the per-CPU `SCHED_STATS` array; attempted is also the sequence.
+pub const STAT_ATTEMPTED: usize = 0;
+pub const STAT_SUBMITTED: usize = 1;
+pub const STAT_RESERVATION_FAILED: usize = 2;
+pub const STAT_READ_FAILED: usize = 3;
+pub const STAT_INVALID_FIELDS: usize = 4;
+pub const STAT_COUNT: usize = 5;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
@@ -99,6 +112,24 @@ pub struct SwitchRecord {
     pub prev: Task,
     pub next: Task,
     pub prev_state: u64,
+}
+
+impl SwitchRecord {
+    /// Rejects invalid signed TIDs and state bits without inventing task metadata.
+    #[must_use]
+    pub fn from_tracepoint(header: Header, prev: i32, next: i32, prev_state: u64) -> Option<Self> {
+        if prev_state & !SWITCH_STATE_MASK != 0
+            || (prev_state & SWITCH_PREEMPTED != 0 && prev_state != SWITCH_PREEMPTED)
+        {
+            return None;
+        }
+        Some(Self {
+            header,
+            prev: Task::unverified(prev.try_into().ok()?),
+            next: Task::unverified(next.try_into().ok()?),
+            prev_state,
+        })
+    }
 }
 
 /// Payload shared by wakeup, wakeup-new, and waking; kind preserves semantics.
@@ -189,5 +220,28 @@ mod tests {
         assert_eq!(header.sequence, 11);
         assert_eq!(header.session_epoch, 13);
         assert_eq!(header.cpu, 3);
+    }
+
+    #[test]
+    fn tracepoint_conversion_preserves_idle_unknown_metadata_and_reported_state() {
+        let header = Header::new(KIND_SWITCH, SWITCH_SIZE, 7, 11, 13, 3);
+        for (prev, next) in [(0, 42), (42, 0), (i32::MAX, i32::MAX)] {
+            for state in [0, 1, 2, 0xff, SWITCH_PREEMPTED] {
+                let record = SwitchRecord::from_tracepoint(header, prev, next, state).unwrap();
+                assert_eq!(record.header, header);
+                assert_eq!(record.prev, Task::unverified(prev.try_into().unwrap()));
+                assert_eq!(record.next, Task::unverified(next.try_into().unwrap()));
+                assert_eq!(record.prev_state, state);
+            }
+        }
+        for (prev, next, state) in [
+            (-1, 1, 0),
+            (1, i32::MIN, 0),
+            (1, 2, SWITCH_PREEMPTED | 1),
+            (1, 2, SWITCH_STATE_MASK + 1),
+            (1, 2, u64::MAX),
+        ] {
+            assert!(SwitchRecord::from_tracepoint(header, prev, next, state).is_none());
+        }
     }
 }

@@ -22,3 +22,4 @@ pedantic = "warn"
 
 [dependencies]
 aya-ebpf = "0.3.0"
+voir-wire = { version = "0.1.0", path = "../crates/voir-wire" }

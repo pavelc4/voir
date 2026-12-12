@@ -1,7 +1,7 @@
 //! Android workload observation through eBPF.
 //!
-//! Process target and resource-limit validation are available; collectors are
-//! not implemented yet.
+//! Process target and resource-limit validation are available. A scheduler probe
+//! is verified by native tests; a public observation session remains pending.
 
 mod error;
 mod session;

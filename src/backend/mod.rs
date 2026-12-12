@@ -1,4 +1,5 @@
 pub(crate) mod decoder;
+mod layout;
 
 #[cfg(all(
     feature = "ebpf",

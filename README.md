@@ -14,15 +14,21 @@ and return typed errors with rejected values. Device page-size compatibility,
 resource allocation, and collector support are not checked by configuration.
 The defaults are initial settings, not measured capacities.
 
-Scheduler record collection and the Mio event loop remain pending. The minimum
-eBPF probe counts `sched_switch` invocations per CPU for native build/load tests;
-it does not emit wire records or expose a live session.
+The eBPF probe emits `sched_switch` records through a bounded ring buffer for
+native tests. A checked tracefs adapter validates field offsets, widths,
+signedness, and the reported-state encoding before capture is enabled with a
+nonzero session epoch. It currently accepts the verified marble format. Target
+filtering, wakeup/lifecycle capture, and the public Mio session remain pending.
 
 The internal `voir-wire` workspace crate defines version-one little-endian
 scheduler/lifecycle records. A private decoder validates their bytes before
 constructing observation values. Wire types and decoded records are not public
-`voir` APIs, and no live collector produces them yet. See the wire crate's
-rustdoc for field and clock semantics.
+`voir` APIs. The switch probe supplies source monotonic time, CPU, attempt
+sequence, and epoch; unavailable TGID/start metadata stays unknown. Per-CPU
+counters distinguish submitted records, reservation failures, field-read
+failures, and invalid fields. Sequences advance before field reads and delivery;
+at sequence exhaustion capture stops on that CPU without reusing a sequence.
+See the wire crate's rustdoc for field and clock semantics.
 
 The default `ebpf` feature prepares an object only for little-endian Android
 arm64 consumers. Host builds and `--no-default-features` skip the kernel build.
@@ -88,7 +94,9 @@ hardware/root, emulator targets, incomplete status, and suites with no executed
 tests fail. The runner is for libtest binaries; it does not run examples.
 Root execution does not establish BPF loading or attachment support.
 With the default feature, the native library suite loads the actual embedded
-probe, checks counter growth while attached, verifies that detach and Drop stop
-the counter, and checks descriptor cleanup after successful and failed attach.
+probe, decodes actual switch records from a sleeping/resuming test thread,
+forces reservation failures with a small ring, and checks resumed delivery and
+per-CPU loss accounting. It also verifies the disabled epoch, detachment, Drop,
+and FD/mapping cleanup after successful and partial failed attachment.
 These tests require working BPF permissions and fail if loading or attachment
 fails. `--no-default-features` tests only the portable contracts.

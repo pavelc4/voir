@@ -78,9 +78,10 @@ remain in the bounded ring. Each sample has a coarse start tick and read time,
 with overall enumeration bounds and a count of threads that vanished. The thread
 limit bounds directory entries examined, including vanished entries; exceeding it
 fails startup and releases the capture resources. Snapshot identities do not
-establish scheduler state or an atomic view. Merging snapshot and lifecycle
-history, handling TID reuse, and periodic target checks belong to the future
-reducer/session. The internal backend provides an explicit target check now.
+establish scheduler state or an atomic view. The private identity owner retains
+the sample's tick range and read time as metadata. Full snapshot reconciliation
+and periodic target checks belong to the future session; the internal backend
+provides an explicit target check now.
 
 The private portable reducer reconstructs one exact thread lifetime from ordered,
 validated records. Initial time stays unknown; wakeups establish runnable time,
@@ -90,8 +91,17 @@ retains its CPU and can include interrupt time. Closed intervals can be clipped
 to a query window; the open interval is provisional. Contradictory switches,
 changed identities, old epochs, and backwards records invalidate the reducer.
 Exit ends its observation without claiming completion of the kernel exit path.
-Identity generations, bootstrap reconciliation, ordering/loss handling, and
-bounded history remain pending before live integration.
+One private TID slot owns that reducer and labels intervals with session epoch,
+TID, and incarnation. A coarse bootstrap sample creates only a candidate; the
+first exact event admits a lifetime and starts coverage at that event. A matching
+tick range does not prove that the proc read saw this lifetime. Exit releases the
+reducer and keeps the last exact identity; a later fork with a newer birth creates
+a fresh incarnation in Unknown state. Final records from an exited lifetime do
+not reopen it. Missing fork/exit, changed or incomplete identity, backwards
+records, and scheduler contradictions invalidate the slot. Its caller must keep
+the slot after exit to preserve generation numbering. The slot stores no history
+or heap data. A bounded multi-thread registry, complete snapshot reconciliation,
+ordering/loss recovery, and retained history remain pending before live use.
 
 Per-CPU counters distinguish submitted records, reservation failures, field-read
 failures, and invalid fields. Sequences advance after target selection and before
@@ -151,13 +161,16 @@ testing uses a separate optimized process and host-only DHAT dependency:
 RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offline backend::decoder::memory:: -- --test-threads=1
 RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offline backend::reader::memory:: -- --test-threads=1
 RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offline engine::scheduler::memory:: -- --test-threads=1
+RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offline engine::identity::memory:: -- --test-threads=1
 ```
 
 The decoder tests include exhaustive single-byte mutations and deterministic
 random input. These bounded smoke tests do not claim coverage-guided fuzzing.
-DHAT checks allocation in the decoder, valid stream reader, and single-thread
-reducer, plus retention after repeated reader errors. The reducer emits intervals
-without retaining history. These checks do not measure loader setup, kernel maps,
+DHAT checks allocation in the decoder, valid stream reader, scheduler reducer,
+and TID slot, plus retention after repeated reader errors and lifetime cleanup.
+The identity check processes repeated fork/wakeup/switch/exit and final-switch
+records on the same slot. The reducers emit intervals without retaining history.
+These checks do not measure multi-thread storage, loader setup, kernel maps,
 ring mappings, or device RSS. Run the instrumented suites separately.
 
 Native tests require a physical Android arm64 device, adb, Python 3, an installed
@@ -199,7 +212,8 @@ coarse birth bounds, vanished threads, and typed read failures. Support tests
 verify repeated temporary attachment cleanup, disabled delivery during a known
 workload, dead targets, and a deliberate UID-2000 child that reports its actual
 permission-denial stage. The parent native suite still runs as verified UID 0.
-Portable scheduler replay tests run in the same native suite. Live reconstruction
+Portable scheduler and identity replay tests run in the same native suite,
+including the adapter from timestamped bootstrap samples. Live reconstruction
 and the public session remain pending.
 These tests require working BPF permissions and fail if loading or attachment
 fails. `--no-default-features` tests only the portable contracts.

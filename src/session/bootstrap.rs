@@ -1,6 +1,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read},
+    num::NonZeroU64,
     os::fd::{AsRawFd, RawFd},
     path::PathBuf,
     time::Instant,
@@ -151,6 +152,15 @@ pub(crate) struct ThreadSnapshot {
     /// A coarse boot-time identity sample; it is not an exact kernel birth or scheduler state.
     pub(crate) start_ticks: u64,
     pub(crate) sampled_at: Instant,
+}
+
+impl ThreadSnapshot {
+    pub(crate) fn birth_sample(
+        &self,
+        tick_ns: NonZeroU64,
+    ) -> Result<crate::engine::identity::BirthSample, crate::engine::identity::Error> {
+        crate::engine::identity::BirthSample::new(self.start_ticks, tick_ns, self.sampled_at)
+    }
 }
 
 #[derive(Debug)]

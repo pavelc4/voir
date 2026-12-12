@@ -301,3 +301,49 @@ fn current_process_opens_and_live_snapshot_has_the_leader() {
             .any(|thread| thread.tid == process.pid)
     );
 }
+
+#[test]
+fn bootstrap_sample_enters_the_portable_identity_owner_without_inventing_state() {
+    use crate::{
+        engine::{identity::Thread, scheduler::State},
+        observation::{Event, Meta, Record, TaskIdentity, WakeKind},
+    };
+
+    let fixture = Fixture::new();
+    let snapshot = fixture.process().unwrap().snapshot(2).unwrap();
+    let sample = &snapshot.threads[0];
+    let birth = sample.birth_sample(10_000_000.try_into().unwrap()).unwrap();
+    assert_eq!(birth.sampled_at, sample.sampled_at);
+    let epoch = 7.try_into().unwrap();
+    let mut thread = Thread::new(
+        sample.tid.try_into().unwrap(),
+        42.try_into().unwrap(),
+        epoch,
+        Some(birth),
+    );
+    assert!(thread.open_interval(1).unwrap().is_none());
+    thread
+        .observe(Record {
+            meta: Meta {
+                ktime_ns: 10,
+                sequence: 1.try_into().unwrap(),
+                session_epoch: epoch,
+                cpu: 0,
+            },
+            event: Event::Wake {
+                task: TaskIdentity::Thread {
+                    tid: sample.tid.try_into().unwrap(),
+                    tgid: Some(42.try_into().unwrap()),
+                    start_boottime_ns: Some(1_230_000_004.try_into().unwrap()),
+                },
+                target_cpu: 1,
+                kind: WakeKind::Waking,
+            },
+        })
+        .unwrap();
+    assert_eq!(thread.sample_match(), Some(true));
+    let interval = thread.open_interval(20).unwrap().unwrap();
+    assert_eq!(interval.interval.start_ns, 10);
+    assert_eq!(interval.interval.state, State::Unknown);
+    assert!(interval.interval.provisional);
+}

@@ -17,13 +17,13 @@ use super::capture::HOOKS;
 const EPOCH: u64 = 0x1234_5678;
 type Stats = [u64; STAT_COUNT];
 
-pub(super) fn descriptors() -> Result<BTreeSet<String>, Box<dyn Error>> {
+pub(crate) fn descriptors() -> Result<BTreeSet<String>, Box<dyn Error>> {
     Ok(fs::read_dir("/proc/self/fd")?
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?)
 }
 
-pub(super) fn ring_mappings() -> Result<BTreeSet<String>, Box<dyn Error>> {
+pub(crate) fn ring_mappings() -> Result<BTreeSet<String>, Box<dyn Error>> {
     Ok(fs::read_to_string("/proc/self/maps")?
         .lines()
         .filter(|line| line.contains("bpf"))

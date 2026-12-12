@@ -14,6 +14,23 @@ and return typed errors with rejected values. Device page-size compatibility,
 resource allocation, and collector support are not checked by configuration.
 The defaults are initial settings, not measured capacities.
 
+`voir::check_support(&config)` returns a `voir::support::SupportReport` for
+the supplied configuration. Inspect
+`report.collector(voir::Collector::Scheduler)` for `SupportStatus::NotChecked`,
+`Available(scope)`, or `Unavailable(error)`. An unavailable result retains its
+`CheckStage` and original error chain through `std::error::Error::source`.
+Host builds report `CheckStage::Platform`; builds without `ebpf` report
+`CheckStage::Backend` before attempting device access.
+
+On Android arm64, a successful `CheckScope::Attachment` check validates the
+original target identity and device layouts, allocates the configured maps/ring,
+and loads, attaches, and detaches all six scheduler hooks. Capture stays disabled.
+The check releases its temporary resources before returning and reserves nothing
+for a later session. It does not enumerate threads or test event delivery,
+bootstrap capacity, reconstruction, or measurement accuracy. Results describe the
+calling process's credentials and device state at check time; repeat the check
+after either changes. Scheduler is the only implemented collector.
+
 The internal Android backend loads switch, wakeup, wakeup-new, waking, fork,
 and exit probes into a bounded ring buffer. It checks the Linux 6.6 adapter,
 ring/page compatibility, switch format, all six raw prototypes, and consumed
@@ -165,7 +182,10 @@ or last hook. Stop failure also verifies that every hook detaches. Bootstrap cas
 exercise concurrent thread churn, preexisting thread identities, target death
 before activation, bounded enumeration failure, and rejected birth ranges/anchors.
 Host fixtures cover malformed proc data, unusual names, truncation, overflow,
-coarse birth bounds, vanished threads, and typed read failures. Public support
-reporting, the scheduler reducer, and the public session remain pending.
+coarse birth bounds, vanished threads, and typed read failures. Support tests
+verify repeated temporary attachment cleanup, disabled delivery during a known
+workload, dead targets, and a deliberate UID-2000 child that reports its actual
+permission-denial stage. The parent native suite still runs as verified UID 0.
+The scheduler reducer and public session remain pending.
 These tests require working BPF permissions and fail if loading or attachment
 fails. `--no-default-features` tests only the portable contracts.

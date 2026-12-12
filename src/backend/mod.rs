@@ -37,4 +37,4 @@ pub(crate) const PROBE_OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "
     target_arch = "aarch64",
     target_endian = "little"
 ))]
-mod probe_tests;
+pub(crate) mod probe_tests;

@@ -1,10 +1,13 @@
 //! Android workload observation through eBPF.
 //!
-//! Process target and resource-limit validation are available. Native tests
-//! exercise the internal Android capture backend; a public session remains pending.
+//! Target/configuration validation and collector support checks are available.
+//! Native tests exercise the internal Android capture backend; a public session remains pending.
 
+mod collectors;
 mod error;
 mod session;
+
+pub mod support;
 
 #[cfg_attr(
     not(test),
@@ -23,5 +26,7 @@ mod backend;
 )]
 mod observation;
 
+pub use collectors::Collector;
 pub use error::Error;
 pub use session::{SessionConfig, Target};
+pub use support::check_support;

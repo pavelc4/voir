@@ -44,38 +44,51 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-#[cfg_attr(
-    not(all(
-        feature = "ebpf",
-        target_os = "android",
-        target_arch = "aarch64",
-        target_endian = "little"
-    )),
-    expect(
-        dead_code,
-        reason = "Android capture stages are absent from portable builds"
-    )
-)]
+/// The operation where a support check or backend observation failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Operation {
+#[non_exhaustive]
+pub enum Operation {
+    /// The backend was disabled at compile time.
+    Backend,
+    /// The build's operating system, architecture, or byte order is unsupported.
+    Platform,
+    /// Read or validate the platform's process clock tick rate.
     ClockTicks,
+    /// Open and validate the original process directory.
     OpenTarget,
+    /// Recheck the retained process identity or its exact kernel birth.
     VerifyTarget,
+    /// Sample existing threads under the configured capacity.
     Bootstrap,
+    /// Read or validate the kernel adapter version.
     KernelRelease,
+    /// Read the runtime page size.
     PageSize,
+    /// Validate ring capacity against the runtime page size.
     RingCapacity,
+    /// Read the scheduler switch format from tracefs.
     ReadSwitchFormat,
+    /// Validate switch layout and state semantics.
     SwitchLayout,
+    /// Read kernel BTF.
     ReadTaskBtf,
+    /// Validate hook prototypes and consumed kernel fields.
     TaskLayout,
+    /// Load the embedded object and allocate its maps.
     LoadObject,
+    /// Set a named configuration map.
     Configure(&'static str),
+    /// Load and verify a named kernel program.
     LoadProgram(&'static str),
+    /// Attach to a named hook.
     Attach(&'static str),
+    /// Detach a named program's link.
     Detach(&'static str),
+    /// Open the userspace ring mapping.
     Ring,
+    /// Read a named health map.
     Health(&'static str),
+    /// Validate a delivered record.
     Decode,
 }
 

@@ -1,7 +1,39 @@
 use std::error::Error as _;
 use std::time::Duration;
 
-use voir::{Error, SessionConfig, Target};
+use voir::support::{CheckScope, CheckStage, SupportStatus};
+use voir::{Collector, Error, SessionConfig, Target, check_support};
+
+#[test]
+fn consumer_can_inspect_scheduler_support_and_its_check_scope() {
+    let config =
+        SessionConfig::new(Target::process(i32::try_from(std::process::id()).unwrap()).unwrap());
+    let report = check_support(&config);
+    assert_eq!(report.config(), &config);
+    let android_backend = cfg!(all(
+        feature = "ebpf",
+        target_os = "android",
+        target_arch = "aarch64",
+        target_endian = "little"
+    ));
+    match (report.collector(Collector::Scheduler), android_backend) {
+        (SupportStatus::Available(scope), true) => {
+            assert_eq!(*scope, CheckScope::Attachment);
+        }
+        (SupportStatus::Unavailable(error), false) => {
+            assert_eq!(
+                error.stage(),
+                if cfg!(feature = "ebpf") {
+                    CheckStage::Platform
+                } else {
+                    CheckStage::Backend
+                }
+            );
+            assert!(error.source().is_some());
+        }
+        (status, _) => panic!("unexpected collector support result: {status:?}"),
+    }
+}
 
 #[test]
 fn consumer_can_construct_a_target_and_inspect_its_error() {

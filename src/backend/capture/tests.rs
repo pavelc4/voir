@@ -17,6 +17,38 @@ fn epoch() -> NonZeroU64 {
 }
 
 #[test]
+fn support_attachment_keeps_capture_disabled_through_a_known_workload() -> Result<(), Box<dyn Error>>
+{
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut capture = Capture::attached(&config()?, epoch())?;
+    assert_eq!(capture.links.len(), HOOKS.len());
+    assert!(capture.bootstrap.is_none());
+    let enabled = Array::<_, u64>::try_from(capture.bpf.map("SESSION_EPOCH").unwrap())?;
+    assert_eq!(enabled.get(&0, 0)?, 0);
+    thread::spawn(workload).join().unwrap();
+    assert_eq!(
+        capture.drain(NonZeroUsize::new(1).unwrap(), |_| {
+            panic!("support check activated event delivery")
+        }),
+        Drain::default()
+    );
+    assert!(
+        capture
+            .health()?
+            .per_cpu
+            .iter()
+            .all(|cpu| cpu.counters == [0; STAT_COUNT])
+    );
+    capture.verify_target()?;
+    capture.stop()?;
+    drop(capture);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
 fn prepared_capture_has_a_borrowable_fd_and_empty_draining_consumes_nothing()
 -> Result<(), Box<dyn Error>> {
     let baseline = descriptors()?;
@@ -152,6 +184,9 @@ fn failure_at_the_first_middle_or_last_hook_keeps_the_source_and_cleans_up()
         })();
         let error = result.err().expect("missing hook attached");
         assert_eq!(error.operation, Operation::Attach("voir_missing_hook"));
+        assert!(error.source().unwrap().is::<aya::programs::ProgramError>());
+        let error = crate::support::SupportError(error);
+        assert_eq!(error.stage(), Operation::Attach("voir_missing_hook"));
         assert!(error.source().unwrap().is::<aya::programs::ProgramError>());
         assert_eq!(descriptors()?, baseline);
         assert_eq!(ring_mappings()?, mappings);

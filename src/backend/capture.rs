@@ -162,14 +162,25 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
+    pub(crate) fn check_support(config: &SessionConfig) -> Result<(), BackendError> {
+        let mut capture = Self::attached(config, NonZeroU64::MIN)?;
+        capture.verify_target()?;
+        capture.stop()
+    }
+
     pub(crate) fn open(config: &SessionConfig, epoch: NonZeroU64) -> Result<Self, BackendError> {
+        let mut capture = Self::attached(config, epoch)?;
+        capture.activate(epoch)?;
+        capture.bootstrap = Some(capture.target.snapshot(config.max_threads())?);
+        capture.anchor_verified = confirm_anchor(&capture.bpf, &capture.target)?.is_some();
+        Ok(capture)
+    }
+
+    fn attached(config: &SessionConfig, epoch: NonZeroU64) -> Result<Self, BackendError> {
         let mut capture = Self::prepared(config, epoch)?;
         for (name, hook) in HOOKS {
             capture.attach(name, hook)?;
         }
-        capture.activate(epoch)?;
-        capture.bootstrap = Some(capture.target.snapshot(config.max_threads())?);
-        capture.anchor_verified = confirm_anchor(&capture.bpf, &capture.target)?.is_some();
         Ok(capture)
     }
 

@@ -108,6 +108,13 @@ fn load_object(bytes: &[u8], capacity: u32) -> Result<Ebpf, BackendError> {
         .map_err(|error| BackendError::new(Operation::LoadObject, error))
 }
 
+fn map_ring(bpf: &mut Ebpf) -> Result<RingBuf<MapData>, BackendError> {
+    let map = bpf
+        .take_map("EVENTS")
+        .ok_or_else(|| missing(Operation::Ring, "EVENTS"))?;
+    RingBuf::try_from(map).map_err(|error| BackendError::new(Operation::Ring, error))
+}
+
 fn confirm_anchor(bpf: &Ebpf, target: &Process) -> Result<Option<u64>, BackendError> {
     let operation = Operation::VerifyTarget;
     let anchor = HashMap::<_, u32, u64>::try_from(
@@ -187,11 +194,7 @@ impl Capture {
     fn prepared(config: &SessionConfig, epoch: NonZeroU64) -> Result<Self, BackendError> {
         let target = target(config)?;
         let mut bpf = prepare(config, &target)?;
-        let map = bpf
-            .take_map("EVENTS")
-            .ok_or_else(|| missing(Operation::Ring, "EVENTS"))?;
-        let ring =
-            RingBuf::try_from(map).map_err(|error| BackendError::new(Operation::Ring, error))?;
+        let ring = map_ring(&mut bpf)?;
         Ok(Self {
             bpf,
             ring,

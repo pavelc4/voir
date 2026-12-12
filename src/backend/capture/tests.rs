@@ -6,6 +6,8 @@ use crate::observation::{Event, WakeKind};
 use std::{error::Error, os::fd::AsRawFd, thread, time::Duration};
 use voir_wire::STAT_COUNT;
 
+mod resources;
+
 fn config() -> Result<SessionConfig, Box<dyn Error>> {
     Ok(SessionConfig::new(crate::Target::process(i32::try_from(
         std::process::id(),

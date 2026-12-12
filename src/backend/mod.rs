@@ -1,8 +1,26 @@
+mod capabilities;
 pub(crate) mod decoder;
 mod layout;
+mod reader;
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        feature = "ebpf",
+        target_os = "android",
+        target_arch = "aarch64",
+        target_endian = "little"
+    )
+))]
 mod task_layout;
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+pub(crate) mod capture;
 
 #[cfg(all(
     feature = "ebpf",

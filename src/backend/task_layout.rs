@@ -133,7 +133,10 @@ fn prototype(
     Ok(())
 }
 
-fn wake_cpu_offset(info: &TypeInformation, task: &btfparse::Struct) -> Result<u64, Box<dyn Error>> {
+fn wake_cpu_offset(
+    info: &TypeInformation,
+    task: &btfparse::Struct,
+) -> Result<u64, Box<dyn Error + Send + Sync>> {
     // arm64 Linux 6.6 task_cpu(p) reads p->thread_info.cpu, including at sched_waking.
     let mut members = task
         .member_list()
@@ -178,7 +181,7 @@ fn wake_cpu_offset(info: &TypeInformation, task: &btfparse::Struct) -> Result<u6
     Ok(combined)
 }
 
-fn parse(bytes: &[u8]) -> Result<TypeInformation, Box<dyn Error>> {
+fn parse(bytes: &[u8]) -> Result<TypeInformation, Box<dyn Error + Send + Sync>> {
     if bytes.get(..4) != Some(&[0x9f, 0xeb, 1, 0]) || bytes.len() > 64 * 1024 * 1024 {
         return Err(UnsupportedBtf("little-endian BTF v1 header/size").into());
     }
@@ -209,7 +212,9 @@ fn parse(bytes: &[u8]) -> Result<TypeInformation, Box<dyn Error>> {
     Ok(TypeInformation::new(&Bytes(bytes)).map_err(InvalidBtf)?)
 }
 
-pub(super) fn validate(bytes: &[u8]) -> Result<[u64; TASK_OFFSET_COUNT], Box<dyn Error>> {
+pub(super) fn validate(
+    bytes: &[u8],
+) -> Result<[u64; TASK_OFFSET_COUNT], Box<dyn Error + Send + Sync>> {
     let info = parse(bytes)?;
     let switch = trace_prototype(&info, "btf_trace_sched_switch")?;
     let params = switch.parameter_list();

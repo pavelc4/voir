@@ -1,0 +1,263 @@
+use std::{
+    fs,
+    io::{self, Read},
+    num::{NonZeroU64, NonZeroUsize},
+    os::fd::{AsFd, BorrowedFd},
+};
+
+use aya::{
+    Ebpf, EbpfLoader,
+    maps::{Array, MapData, PerCpuArray, RingBuf},
+    programs::{RawTracePoint, raw_trace_point::RawTracePointLinkId},
+};
+use voir_wire::{GUARD_COUNT, STAT_COUNT, TASK_OFFSET_COUNT};
+
+use super::{capabilities, reader::Reader};
+use crate::{
+    SessionConfig,
+    error::{BackendError, BackendFailure, Operation},
+    observation::Record,
+};
+
+pub(super) const HOOKS: [(&str, &str); 6] = [
+    ("voir_sched_switch", "sched_switch"),
+    ("voir_sched_fork", "sched_process_fork"),
+    ("voir_sched_exit", "sched_process_exit"),
+    ("voir_sched_wakeup", "sched_wakeup"),
+    ("voir_sched_wakeup_new", "sched_wakeup_new"),
+    ("voir_sched_waking", "sched_waking"),
+];
+
+unsafe extern "C" {
+    fn getpagesize() -> i32;
+}
+
+fn missing(operation: Operation, name: &'static str) -> BackendError {
+    BackendError::new(operation, BackendFailure::Missing(name))
+}
+
+pub(super) fn prepare(config: &SessionConfig) -> Result<Ebpf, BackendError> {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_err(|error| BackendError::new(Operation::KernelRelease, error))?;
+    capabilities::kernel_release(&release)?;
+    // SAFETY: Bionic's getpagesize has no arguments and no ownership or pointer requirements.
+    let page_size = u32::try_from(unsafe { getpagesize() })
+        .map_err(|error| BackendError::new(Operation::PageSize, error))?;
+    capabilities::ring_capacity(config.ring_buffer_bytes(), page_size)?;
+    let format = fs::read_to_string("/sys/kernel/tracing/events/sched/sched_switch/format")
+        .map_err(|error| BackendError::new(Operation::ReadSwitchFormat, error))?;
+    super::layout::validate_switch_format(&format)
+        .map_err(|error| BackendError::new(Operation::SwitchLayout, error))?;
+    let mut btf = Vec::new();
+    fs::File::open("/sys/kernel/btf/vmlinux")
+        .and_then(|file| file.take(64 * 1024 * 1024 + 1).read_to_end(&mut btf))
+        .map_err(|error| BackendError::new(Operation::ReadTaskBtf, error))?;
+    let offsets = super::task_layout::validate(&btf)
+        .map_err(|error| BackendError::new(Operation::TaskLayout, error))?;
+    let mut bpf = load_object(super::PROBE_OBJECT, config.ring_buffer_bytes())?;
+    let operation = Operation::Configure("TASK_OFFSETS");
+    Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
+        bpf.map_mut("TASK_OFFSETS")
+            .ok_or_else(|| missing(operation, "TASK_OFFSETS"))?,
+    )
+    .and_then(|mut map| map.set(0, &offsets, 0))
+    .map_err(|error| BackendError::new(operation, error))?;
+    let operation = Operation::Configure("TARGET_TGID");
+    Array::<_, u32>::try_from(
+        bpf.map_mut("TARGET_TGID")
+            .ok_or_else(|| missing(operation, "TARGET_TGID"))?,
+    )
+    .and_then(|mut map| map.set(0, &config.target().pid().unsigned_abs(), 0))
+    .map_err(|error| BackendError::new(operation, error))?;
+    for (name, _) in HOOKS {
+        let operation = Operation::LoadProgram(name);
+        let program: &mut RawTracePoint = bpf
+            .program_mut(name)
+            .ok_or_else(|| missing(operation, name))?
+            .try_into()
+            .map_err(|error| BackendError::new(operation, error))?;
+        program
+            .load()
+            .map_err(|error| BackendError::new(operation, error))?;
+    }
+    Ok(bpf)
+}
+
+fn load_object(bytes: &[u8], capacity: u32) -> Result<Ebpf, BackendError> {
+    EbpfLoader::new()
+        .map_max_entries("EVENTS", capacity)
+        .load(bytes)
+        .map_err(|error| BackendError::new(Operation::LoadObject, error))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Health {
+    /// Live map reads are separate observations, not a coherent snapshot while hooks run.
+    pub(crate) per_cpu: Vec<CpuHealth>,
+    pub(crate) decoder_errors: u64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct CpuHealth {
+    pub(crate) counters: [u64; STAT_COUNT],
+    pub(crate) rejected_reentry: [u64; GUARD_COUNT - 1],
+    pub(crate) busy: bool,
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct Drain {
+    pub(crate) consumed: usize,
+    pub(crate) delivered: usize,
+    /// The caller must continue draining; this does not assert that another record exists.
+    pub(crate) budget_exhausted: bool,
+}
+
+pub(crate) struct Capture {
+    bpf: Ebpf,
+    ring: RingBuf<MapData>,
+    reader: Reader,
+    links: Vec<(&'static str, RawTracePointLinkId)>,
+}
+
+impl Capture {
+    pub(crate) fn open(config: &SessionConfig, epoch: NonZeroU64) -> Result<Self, BackendError> {
+        let mut capture = Self::prepared(config, epoch)?;
+        for (name, hook) in HOOKS {
+            capture.attach(name, hook)?;
+        }
+        capture.epoch(epoch.get())?;
+        Ok(capture)
+    }
+
+    fn prepared(config: &SessionConfig, epoch: NonZeroU64) -> Result<Self, BackendError> {
+        let mut bpf = prepare(config)?;
+        let map = bpf
+            .take_map("EVENTS")
+            .ok_or_else(|| missing(Operation::Ring, "EVENTS"))?;
+        let ring =
+            RingBuf::try_from(map).map_err(|error| BackendError::new(Operation::Ring, error))?;
+        Ok(Self {
+            bpf,
+            ring,
+            reader: Reader::new(epoch),
+            links: Vec::with_capacity(HOOKS.len()),
+        })
+    }
+
+    fn attach(&mut self, name: &'static str, hook: &'static str) -> Result<(), BackendError> {
+        let operation = Operation::Attach(hook);
+        let program: &mut RawTracePoint = self
+            .bpf
+            .program_mut(name)
+            .ok_or_else(|| missing(operation, name))?
+            .try_into()
+            .map_err(|error| BackendError::new(operation, error))?;
+        let link = program
+            .attach(hook)
+            .map_err(|error| BackendError::new(operation, error))?;
+        self.links.push((name, link));
+        Ok(())
+    }
+
+    fn epoch(&mut self, epoch: u64) -> Result<(), BackendError> {
+        let operation = Operation::Configure("SESSION_EPOCH");
+        Array::<_, u64>::try_from(
+            self.bpf
+                .map_mut("SESSION_EPOCH")
+                .ok_or_else(|| missing(operation, "SESSION_EPOCH"))?,
+        )
+        .and_then(|mut map| map.set(0, &epoch, 0))
+        .map_err(|error| BackendError::new(operation, error))
+    }
+
+    pub(crate) fn stop(&mut self) -> Result<(), BackendError> {
+        let mut failed = self.epoch(0).err();
+        for (name, link) in self.links.drain(..) {
+            let operation = Operation::Detach(name);
+            let result = (|| {
+                let program: &mut RawTracePoint = self
+                    .bpf
+                    .program_mut(name)
+                    .ok_or_else(|| missing(operation, name))?
+                    .try_into()
+                    .map_err(|error| BackendError::new(operation, error))?;
+                program
+                    .detach(link)
+                    .map_err(|error| BackendError::new(operation, error))
+            })();
+            if let Err(error) = result {
+                failed.get_or_insert(error);
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn drain(
+        &mut self,
+        budget: NonZeroUsize,
+        mut consume: impl FnMut(Result<Record, BackendError>),
+    ) -> Drain {
+        let mut report = Drain::default();
+        for _ in 0..budget.get() {
+            let Some(item) = self.ring.next() else {
+                return report;
+            };
+            let record = self.reader.decode(&item);
+            report.consumed += 1;
+            report.delivered += usize::from(record.is_ok());
+            consume(record);
+        }
+        report.budget_exhausted = true;
+        report
+    }
+
+    pub(crate) fn health(&self) -> Result<Health, BackendError> {
+        let operation = Operation::Health("SCHED_STATS");
+        let stats = PerCpuArray::<_, [u64; STAT_COUNT]>::try_from(
+            self.bpf
+                .map("SCHED_STATS")
+                .ok_or_else(|| missing(operation, "SCHED_STATS"))?,
+        )
+        .and_then(|map| map.get(&0, 0))
+        .map_err(|error| BackendError::new(operation, error))?;
+        let operation = Operation::Health("SCHED_GUARD");
+        let guards = PerCpuArray::<_, [u64; GUARD_COUNT]>::try_from(
+            self.bpf
+                .map("SCHED_GUARD")
+                .ok_or_else(|| missing(operation, "SCHED_GUARD"))?,
+        )
+        .and_then(|map| map.get(&0, 0))
+        .map_err(|error| BackendError::new(operation, error))?;
+        if stats.len() != guards.len() {
+            return Err(BackendError::new(
+                operation,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "counter and guard CPU counts differ",
+                ),
+            ));
+        }
+        let per_cpu = stats
+            .iter()
+            .zip(guards.iter())
+            .map(|(stats, guard)| CpuHealth {
+                counters: *stats,
+                rejected_reentry: std::array::from_fn(|index| guard[index + 1]),
+                busy: guard[0] != 0,
+            })
+            .collect();
+        Ok(Health {
+            per_cpu,
+            decoder_errors: self.reader.errors,
+        })
+    }
+}
+
+impl AsFd for Capture {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.ring.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests;

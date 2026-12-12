@@ -1,5 +1,5 @@
 use aya::{
-    Ebpf, EbpfLoader,
+    Ebpf,
     maps::{Array, HashMap, MapData, PerCpuArray, PerCpuValues, RingBuf},
     programs::{RawTracePoint, raw_trace_point::RawTracePointLinkId},
 };
@@ -12,25 +12,18 @@ use voir_wire::{
 use crate::observation::{Event, Record, TaskIdentity};
 
 mod wake;
+use super::capture::HOOKS;
 
 const EPOCH: u64 = 0x1234_5678;
 type Stats = [u64; STAT_COUNT];
-const HOOKS: [(&str, &str); 6] = [
-    ("voir_sched_switch", "sched_switch"),
-    ("voir_sched_fork", "sched_process_fork"),
-    ("voir_sched_exit", "sched_process_exit"),
-    ("voir_sched_wakeup", "sched_wakeup"),
-    ("voir_sched_wakeup_new", "sched_wakeup_new"),
-    ("voir_sched_waking", "sched_waking"),
-];
 
-fn descriptors() -> Result<BTreeSet<String>, Box<dyn Error>> {
+pub(super) fn descriptors() -> Result<BTreeSet<String>, Box<dyn Error>> {
     Ok(fs::read_dir("/proc/self/fd")?
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?)
 }
 
-fn ring_mappings() -> Result<BTreeSet<String>, Box<dyn Error>> {
+pub(super) fn ring_mappings() -> Result<BTreeSet<String>, Box<dyn Error>> {
     Ok(fs::read_to_string("/proc/self/maps")?
         .lines()
         .filter(|line| line.contains("bpf"))
@@ -45,29 +38,9 @@ fn load_probe(ring_bytes: u32) -> Result<Ebpf, Box<dyn Error>> {
         .find(|line| line.starts_with("Uid:"))
         .ok_or("missing test UID")?;
     assert_eq!(uid.split_whitespace().nth(2), Some("0"));
-    super::layout::validate_switch_format(&fs::read_to_string(
-        "/sys/kernel/tracing/events/sched/sched_switch/format",
-    )?)?;
-    assert!(fs::read_to_string("/proc/sys/kernel/osrelease")?.starts_with("6.6."));
-    let offsets = super::task_layout::validate(&fs::read("/sys/kernel/btf/vmlinux")?)?;
-    let mut bpf = EbpfLoader::new()
-        .map_max_entries("EVENTS", ring_bytes)
-        .load(super::PROBE_OBJECT)?;
-    Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
-        bpf.map_mut("TASK_OFFSETS").ok_or("missing task offsets")?,
-    )?
-    .set(0, &offsets, 0)?;
-    Array::<_, u32>::try_from(bpf.map_mut("TARGET_TGID").ok_or("missing target")?)?.set(
-        0,
-        &std::process::id(),
-        0,
-    )?;
-    for (name, _) in HOOKS {
-        let program: &mut RawTracePoint =
-            bpf.program_mut(name).ok_or("missing probe")?.try_into()?;
-        program.load()?;
-    }
-    Ok(bpf)
+    let target = crate::Target::process(i32::try_from(std::process::id())?)?;
+    let config = crate::SessionConfig::new(target).with_ring_buffer_bytes(ring_bytes)?;
+    Ok(super::capture::prepare(&config)?)
 }
 
 fn enable(bpf: &mut Ebpf) -> Result<(), Box<dyn Error>> {
@@ -141,7 +114,7 @@ fn drain(ring: &mut RingBuf<MapData>, budget: usize) -> Result<Vec<Record>, Box<
     Ok(records)
 }
 
-fn check_accounting(records: &[Record], stats: &[Stats]) -> u64 {
+pub(super) fn check_accounting(records: &[Record], stats: &[Stats]) -> u64 {
     let mut last = vec![0; stats.len()];
     let mut times = vec![0; stats.len()];
     let mut submitted = vec![0; stats.len()];
@@ -445,7 +418,7 @@ fn sequence_exhaustion_stops_capture_without_zero_or_repeated_sequences()
     Ok(())
 }
 
-fn workload() -> (u32, u64) {
+pub(super) fn workload() -> (u32, u64) {
     let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
     let tid = stat.split_whitespace().next().unwrap().parse().unwrap();
     let (_, fields) = stat.rsplit_once(") ").unwrap();
@@ -465,7 +438,7 @@ fn is_target(task: TaskIdentity) -> bool {
     matches!(task, TaskIdentity::Thread { tgid: Some(tgid), .. } if tgid.get() == std::process::id())
 }
 
-fn assert_lifetime(records: &[Record], tid: u32, start_ticks: u64) {
+pub(super) fn assert_lifetime(records: &[Record], tid: u32, start_ticks: u64) {
     let child = records
         .iter()
         .find_map(|record| match record.event {

@@ -14,12 +14,19 @@ and return typed errors with rejected values. Device page-size compatibility,
 resource allocation, and collector support are not checked by configuration.
 The defaults are initial settings, not measured capacities.
 
-The eBPF probe emits switch, wakeup, wakeup-new, waking, fork, and exit records
-through a bounded ring buffer for native tests. Raw tracepoints provide task
-pointers; the test loader checks all six prototypes and consumed task fields
-against device BTF before enabling capture. Scheduler state reporting and the
-arm64 `task_cpu` field are restricted to the verified Linux 6.6 adapter. The
-public Mio session remains pending.
+The internal Android backend loads switch, wakeup, wakeup-new, waking, fork,
+and exit probes into a bounded ring buffer. It checks the Linux 6.6 adapter,
+ring/page compatibility, switch format, all six raw prototypes, and consumed
+task fields against device BTF. It enables capture after every hook is attached.
+Native tests exercise this production path. The public Mio session remains pending.
+
+One caller owns the backend, ring mapping, maps, and links. Draining has an
+explicit record budget and passes validated records or typed errors directly
+to the caller. A budget exhausted result requests continuation without claiming
+that another record exists. The backend adds no event queue, thread, or executor.
+It lends its ring descriptor for later polling integration. Backend errors retain
+their operation and original source; they remain internal until the session API
+is implemented.
 
 Wake records preserve their hook kind and `task_cpu` independently of the source
 CPU. Waking happens before CPU selection, so its reported CPU can change before
@@ -46,11 +53,17 @@ at sequence exhaustion capture stops on that CPU without reusing a sequence.
 An interrupting raw hook cannot borrow another hook's active per-CPU counters:
 a guard rejects it and counts the rejection separately by hook kind, before
 target selection. These health counters cover rejected cross-hook reentry;
-kernel suppression of same-program recursion is not yet read by the loader.
+kernel suppression of same-program recursion is not yet read by the backend.
+Health reads expose these counters and decoder/epoch failures. Reads while hooks
+run are separate observations; stop capture before reconciling final counters.
+Stopping attempts every detachment even if disabling the epoch fails. Dropping
+the owner releases its resources, including after partial initialization failure.
 See the wire crate's rustdoc for field and clock semantics.
 
 The default `ebpf` feature prepares an object only for little-endian Android
 arm64 consumers. Host builds and `--no-default-features` skip the kernel build.
+Aya and BTF parsing are optional runtime dependencies for this Android backend;
+host and portable builds have only `voir-wire` as a normal dependency.
 In a checkout, root `build.rs` invokes the separate `ebpf/` workspace with its
 own lockfile and `nightly-2026-11-16`, strips inherited userspace build settings,
 and builds offline into `OUT_DIR/bpf-target`. Install the prerequisites and fetch
@@ -87,11 +100,14 @@ testing uses a separate optimized process and host-only DHAT dependency:
 
 ```sh
 RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offline backend::decoder::memory:: -- --test-threads=1
+RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offline backend::reader::memory:: -- --test-threads=1
 ```
 
 The decoder tests include exhaustive single-byte mutations and deterministic
 random input. These bounded smoke tests do not claim coverage-guided fuzzing.
-DHAT measures the userspace decoder, not kernel maps or ring-buffer memory.
+DHAT checks allocation in the decoder and valid stream reader, plus retention
+after repeated reader errors. It does not measure loader setup, kernel maps,
+ring mappings, or device RSS. Run the instrumented suites separately.
 
 Native tests require a physical Android arm64 device, adb, Python 3, an installed
 Rust `aarch64-linux-android` target, and an Android NDK. Select the NDK path for
@@ -121,7 +137,10 @@ map, ring saturation/recovery, and per-CPU loss accounting. Native fault injecti
 covers identity helper failure, overflowing payload addresses, invalid CPU fields,
 and guard rejection/recovery; it does not force actual nested interrupts. Tests
 verify disabled capture, detachment, Drop, and FD/mapping cleanup after successful
-and partial failed attachment. BTF parsing uses a dev-dependency; Aya loading and
-draining remain test infrastructure until the production backend is implemented.
+and partial failed attachment. Additional backend tests verify borrowed descriptor
+ownership, empty drains, continuation after a drain budget, final loss counters,
+repeated stop, missing health maps, and attachment failures at the first, middle,
+or last hook. Stop failure also verifies that every hook detaches. Target bootstrap,
+support reporting, the scheduler reducer, and the public session remain pending.
 These tests require working BPF permissions and fail if loading or attachment
 fails. `--no-default-features` tests only the portable contracts.

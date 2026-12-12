@@ -1,7 +1,7 @@
 //! Android workload observation through eBPF.
 //!
-//! Process target and resource-limit validation are available. A scheduler probe
-//! is verified by native tests; a public observation session remains pending.
+//! Process target and resource-limit validation are available. Native tests
+//! exercise the internal Android capture backend; a public session remains pending.
 
 mod error;
 mod session;
@@ -10,7 +10,7 @@ mod session;
     not(test),
     expect(
         dead_code,
-        reason = "The validated decoder precedes its live backend caller in P0-04"
+        reason = "The internal capture backend precedes its public Session caller"
     )
 )]
 mod backend;
@@ -18,7 +18,7 @@ mod backend;
     not(test),
     expect(
         dead_code,
-        reason = "Internal observation values are consumed by decoder tests until live capture exists"
+        reason = "Internal capture records precede the scheduler engine and public Session"
     )
 )]
 mod observation;

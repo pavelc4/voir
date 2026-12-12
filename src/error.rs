@@ -12,6 +12,10 @@ pub enum Error {
     InvalidRingBufferSize(u32),
     /// Retention was zero or exceeded a `u64` count of nanoseconds.
     InvalidRetention(Duration),
+    /// The maximum number of pending timestamp-ordered records was zero.
+    InvalidPendingRecordLimit(usize),
+    /// The maximum number of retained closed intervals was zero.
+    InvalidRetainedIntervalLimit(usize),
 }
 
 impl fmt::Display for Error {
@@ -37,6 +41,14 @@ impl fmt::Display for Error {
                 formatter,
                 "invalid retention {retention:?}: expected 1..={} nanoseconds",
                 u64::MAX
+            ),
+            Self::InvalidPendingRecordLimit(limit) => write!(
+                formatter,
+                "invalid pending record limit {limit}: expected a positive count"
+            ),
+            Self::InvalidRetainedIntervalLimit(limit) => write!(
+                formatter,
+                "invalid retained interval limit {limit}: expected a positive count"
             ),
         }
     }

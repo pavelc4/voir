@@ -5,15 +5,18 @@ use crate::Error;
 
 /// A process target and numeric resource limits for an observation session.
 ///
-/// Defaults are 128 threads, a 2 MiB ring buffer, and two seconds of retention.
-/// These are initial settings, not measured capacities. Construction allocates
-/// no collector resources and does not check device support or page alignment.
+/// Defaults are 128 threads, a 2 MiB ring buffer, two seconds of retention, 4096
+/// pending records, and 8192 retained intervals. These are initial settings,
+/// not measured capacities. Construction allocates no collector resources and
+/// does not check device support or page alignment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionConfig {
     target: Target,
     max_threads: u32,
     ring_buffer_bytes: u32,
     retention: Duration,
+    max_pending_records: usize,
+    max_retained_intervals: usize,
 }
 
 impl SessionConfig {
@@ -25,6 +28,8 @@ impl SessionConfig {
             max_threads: 128,
             ring_buffer_bytes: 2 * 1024 * 1024,
             retention: Duration::from_secs(2),
+            max_pending_records: 4096,
+            max_retained_intervals: 8192,
         }
     }
 
@@ -71,6 +76,32 @@ impl SessionConfig {
         Ok(self)
     }
 
+    /// Sets the maximum number of records held for timestamp ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidPendingRecordLimit`] when `limit` is zero.
+    pub fn with_max_pending_records(mut self, limit: usize) -> Result<Self, Error> {
+        if limit == 0 {
+            return Err(Error::InvalidPendingRecordLimit(limit));
+        }
+        self.max_pending_records = limit;
+        Ok(self)
+    }
+
+    /// Sets the maximum number of closed intervals retained for snapshot queries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidRetainedIntervalLimit`] when `limit` is zero.
+    pub fn with_max_retained_intervals(mut self, limit: usize) -> Result<Self, Error> {
+        if limit == 0 {
+            return Err(Error::InvalidRetainedIntervalLimit(limit));
+        }
+        self.max_retained_intervals = limit;
+        Ok(self)
+    }
+
     /// Returns the selected process target.
     #[must_use]
     pub const fn target(&self) -> Target {
@@ -94,6 +125,18 @@ impl SessionConfig {
     pub const fn retention(&self) -> Duration {
         self.retention
     }
+
+    /// Returns the maximum number of records held for timestamp ordering.
+    #[must_use]
+    pub const fn max_pending_records(&self) -> usize {
+        self.max_pending_records
+    }
+
+    /// Returns the maximum number of closed intervals retained for snapshots.
+    #[must_use]
+    pub const fn max_retained_intervals(&self) -> usize {
+        self.max_retained_intervals
+    }
 }
 
 #[cfg(test)]
@@ -114,6 +157,8 @@ mod tests {
         assert_eq!(config.max_threads(), 128);
         assert_eq!(config.ring_buffer_bytes(), 2 * 1024 * 1024);
         assert_eq!(config.retention(), Duration::from_secs(2));
+        assert_eq!(config.max_pending_records(), 4096);
+        assert_eq!(config.max_retained_intervals(), 8192);
     }
 
     #[test]
@@ -124,11 +169,17 @@ mod tests {
             .with_ring_buffer_bytes(4096)
             .unwrap()
             .with_retention(Duration::from_nanos(1))
+            .unwrap()
+            .with_max_pending_records(10)
+            .unwrap()
+            .with_max_retained_intervals(20)
             .unwrap();
         assert_eq!(config.target().pid(), 42);
         assert_eq!(config.max_threads(), 1);
         assert_eq!(config.ring_buffer_bytes(), 4096);
         assert_eq!(config.retention(), Duration::from_nanos(1));
+        assert_eq!(config.max_pending_records(), 10);
+        assert_eq!(config.max_retained_intervals(), 20);
     }
 
     #[test]
@@ -175,5 +226,17 @@ mod tests {
                 Err(Error::InvalidRetention(retention))
             );
         }
+    }
+
+    #[test]
+    fn pending_record_and_retained_interval_limits_reject_zero() {
+        assert_eq!(
+            config().with_max_pending_records(0),
+            Err(Error::InvalidPendingRecordLimit(0))
+        );
+        assert_eq!(
+            config().with_max_retained_intervals(0),
+            Err(Error::InvalidRetainedIntervalLimit(0))
+        );
     }
 }

@@ -4,6 +4,22 @@ use std::time::Duration;
 use voir::support::{CheckScope, CheckStage, SupportStatus};
 use voir::{Collector, Error, SessionConfig, Target, check_support};
 
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+use std::num::NonZeroUsize;
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+use voir::{SchedulerState, Session};
+
 #[test]
 fn consumer_can_inspect_scheduler_support_and_its_check_scope() {
     let config =
@@ -58,11 +74,17 @@ fn consumer_can_configure_limits_and_match_validation_errors() {
         .with_ring_buffer_bytes(1024 * 1024)
         .unwrap()
         .with_retention(Duration::from_millis(500))
+        .unwrap()
+        .with_max_pending_records(32)
+        .unwrap()
+        .with_max_retained_intervals(64)
         .unwrap();
     assert_eq!(config.target(), target);
     assert_eq!(config.max_threads(), 16);
     assert_eq!(config.ring_buffer_bytes(), 1024 * 1024);
     assert_eq!(config.retention(), Duration::from_millis(500));
+    assert_eq!(config.max_pending_records(), 32);
+    assert_eq!(config.max_retained_intervals(), 64);
 
     let cases = [
         (
@@ -80,6 +102,16 @@ fn consumer_can_configure_limits_and_match_validation_errors() {
             Error::InvalidRetention(Duration::ZERO),
             "invalid retention 0ns: expected 1..=18446744073709551615 nanoseconds",
         ),
+        (
+            config.with_max_pending_records(0),
+            Error::InvalidPendingRecordLimit(0),
+            "invalid pending record limit 0: expected a positive count",
+        ),
+        (
+            config.with_max_retained_intervals(0),
+            Error::InvalidRetainedIntervalLimit(0),
+            "invalid retained interval limit 0: expected a positive count",
+        ),
     ];
     for (result, expected, message) in cases {
         let error = result.unwrap_err();
@@ -87,4 +119,72 @@ fn consumer_can_configure_limits_and_match_validation_errors() {
         assert_eq!(error.to_string(), message);
         assert!(error.source().is_none());
     }
+}
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+#[test]
+fn consumer_can_open_stop_drain_query_and_close_a_session() -> Result<(), Box<dyn std::error::Error>>
+{
+    let target = Target::process(i32::try_from(std::process::id())?)?;
+    let config = SessionConfig::new(target)
+        .with_max_threads(256)?
+        .with_max_pending_records(256)?
+        .with_max_retained_intervals(512)?;
+    let mut session = Session::open(config)?;
+
+    for _ in 0..8 {
+        std::thread::spawn(|| std::thread::sleep(Duration::from_millis(2)))
+            .join()
+            .unwrap();
+    }
+    session.stop()?;
+
+    let budget = NonZeroUsize::new(1).unwrap();
+    let mut intervals = Vec::new();
+    let mut finalized = false;
+    for _ in 0..16_384 {
+        let turn = session.try_drain(0, budget)?;
+        assert!(turn.records_consumed() <= budget.get());
+        assert!(turn.records_delivered() <= turn.records_consumed());
+        intervals.extend_from_slice(turn.intervals());
+        finalized = turn.finalized();
+        if finalized && !turn.capture_budget_exhausted() && !turn.stream_pending() {
+            break;
+        }
+    }
+
+    assert!(finalized);
+    assert_ne!(intervals, []);
+    let snapshot = session.snapshot(0..u64::MAX)?;
+    assert_eq!(snapshot, intervals);
+    for interval in snapshot {
+        let key = interval.key();
+        assert_ne!(key.session_epoch(), 0);
+        assert_ne!(key.tid(), 0);
+        assert_ne!(key.incarnation(), 0);
+        assert!(interval.start_ns() < interval.end_ns());
+        let _: SchedulerState = interval.state();
+    }
+
+    session.close()?;
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+#[test]
+fn consumer_can_drop_a_session() -> Result<(), Box<dyn std::error::Error>> {
+    let target = Target::process(i32::try_from(std::process::id())?)?;
+    let session = Session::open(SessionConfig::new(target))?;
+    drop(session);
+    Ok(())
 }

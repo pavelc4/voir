@@ -1,16 +1,20 @@
 //! Android workload observation through eBPF.
 //!
-//! Target/configuration validation and collector support checks are available.
-//! Native tests exercise the internal Android capture backend; a public session remains pending.
+//! A caller-driven scheduler session is available on Android arm64 with the `ebpf` feature.
+//! Other builds expose target/configuration validation and collector support checks only.
 
 mod collectors;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "The portable reducer precedes the session owner")
+    expect(
+        dead_code,
+        reason = "The reducer includes helpers outside the public Session API"
+    )
 )]
 mod engine;
 mod error;
 mod session;
+mod types;
 
 pub mod support;
 
@@ -18,7 +22,7 @@ pub mod support;
     not(test),
     expect(
         dead_code,
-        reason = "The internal capture backend precedes its public Session caller"
+        reason = "Backend fault-injection helpers remain native-test-only"
     )
 )]
 mod backend;
@@ -26,7 +30,7 @@ mod backend;
     not(test),
     expect(
         dead_code,
-        reason = "Internal capture records precede the public Session"
+        reason = "Normalized capture records remain private to the backend and engine"
     )
 )]
 mod observation;
@@ -35,3 +39,12 @@ pub use collectors::Collector;
 pub use error::Error;
 pub use session::{SessionConfig, Target};
 pub use support::check_support;
+pub use types::{SchedulerState, TaskInterval, TaskKey};
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+pub use session::{Session, SessionError, SessionTurn};

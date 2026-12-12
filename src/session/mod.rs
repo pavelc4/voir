@@ -1,3 +1,10 @@
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+mod api;
 mod config;
 #[cfg(any(
     all(test, any(target_os = "linux", target_os = "android")),
@@ -8,10 +15,6 @@ mod config;
         target_endian = "little"
     )
 ))]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The Mio reactor precedes the public Session")
-)]
 mod reactor;
 mod target;
 
@@ -23,7 +26,10 @@ mod target;
 ))]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "The private core precedes the public Session API")
+    expect(
+        dead_code,
+        reason = "Private SessionCore diagnostics remain native-test-only"
+    )
 )]
 mod runtime;
 
@@ -45,11 +51,15 @@ pub(crate) use reactor::CapturePump;
         target_endian = "little"
     )
 ))]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Bootstrap metadata precedes the scheduler engine")
-)]
 pub(crate) mod bootstrap;
 
 pub use config::SessionConfig;
 pub use target::Target;
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+pub use api::{Session, SessionError, SessionTurn};

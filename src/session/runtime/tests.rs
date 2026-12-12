@@ -23,8 +23,6 @@ fn open() -> Result<SessionCore, Box<dyn Error>> {
     Ok(SessionCore::open(
         config()?,
         NonZeroU64::new(0xfeed_beef).unwrap(),
-        NonZeroUsize::new(4096).unwrap(),
-        NonZeroUsize::new(8192).unwrap(),
     )?)
 }
 

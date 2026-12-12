@@ -4,18 +4,12 @@ use std::{
 };
 
 use crate::observation::{Event, Record, TaskIdentity};
+pub(crate) use crate::types::{TaskInterval, TaskKey as Key};
 
 use super::scheduler::{self, Scheduler};
 
 pub(crate) mod registry;
 pub(crate) mod snapshot;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Key {
-    pub(crate) epoch: NonZeroU64,
-    pub(crate) tid: NonZeroU32,
-    pub(crate) incarnation: NonZeroU64,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BirthSample {
@@ -61,12 +55,6 @@ pub(crate) enum Error {
     GenerationExhausted,
     Scheduler(scheduler::Error),
     Invalidated,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TaskInterval {
-    pub(crate) key: Key,
-    pub(crate) interval: scheduler::Interval,
 }
 
 struct Lifetime {

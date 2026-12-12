@@ -24,6 +24,7 @@ pub(crate) enum Error {
     OutputAllocation(TryReserveError),
     InvalidConfig(&'static str),
     NoCpuCounters,
+    SessionEpochExhausted,
 }
 
 impl From<BackendError> for Error {
@@ -54,6 +55,7 @@ impl fmt::Display for Error {
             }
             Self::InvalidConfig(field) => write!(formatter, "invalid session {field}"),
             Self::NoCpuCounters => formatter.write_str("capture reports no CPU counters"),
+            Self::SessionEpochExhausted => formatter.write_str("session epoch space exhausted"),
         }
     }
 }
@@ -66,7 +68,8 @@ impl std::error::Error for Error {
             | Self::OutputCapacity { .. }
             | Self::OutputAllocation(_)
             | Self::InvalidConfig(_)
-            | Self::NoCpuCounters => None,
+            | Self::NoCpuCounters
+            | Self::SessionEpochExhausted => None,
         }
     }
 }
@@ -87,12 +90,11 @@ pub(crate) struct SessionCore {
 }
 
 impl SessionCore {
-    pub(crate) fn open(
-        config: SessionConfig,
-        epoch: NonZeroU64,
-        record_limit: NonZeroUsize,
-        interval_limit: NonZeroUsize,
-    ) -> Result<Self, Error> {
+    pub(crate) fn open(config: SessionConfig, epoch: NonZeroU64) -> Result<Self, Error> {
+        let record_limit = NonZeroUsize::new(config.max_pending_records())
+            .ok_or(Error::InvalidConfig("maximum pending records"))?;
+        let interval_limit = NonZeroUsize::new(config.max_retained_intervals())
+            .ok_or(Error::InvalidConfig("maximum retained intervals"))?;
         let capture = Capture::open(&config, epoch)?;
         let mut pump = CapturePump::new(capture)?;
         let (snapshot, tick_ns) = pump.take_bootstrap()?;

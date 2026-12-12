@@ -1,22 +1,7 @@
 use std::{num::NonZeroU64, ops::Range};
 
 use crate::observation::{Event, Record, TaskIdentity, WakeKind};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum State {
-    Unknown,
-    /// Switch residency can include interrupt time.
-    Scheduled {
-        cpu: u32,
-    },
-    Runnable,
-    SleepingOrBlocked {
-        reported_state: u64,
-    },
-    StoppedOrOther {
-        reported_state: u64,
-    },
-}
+pub(crate) use crate::types::SchedulerState as State;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Interval {

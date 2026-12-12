@@ -79,7 +79,7 @@ impl Registry {
         self.threads.binary_search_by_key(&tid, |thread| thread.tid)
     }
 
-    fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.invalidated = true;
         for thread in &mut self.threads {
             thread.invalidate();

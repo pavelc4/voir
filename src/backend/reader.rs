@@ -15,6 +15,10 @@ impl Reader {
         Self { epoch, errors: 0 }
     }
 
+    pub(super) fn epoch(&self) -> NonZeroU64 {
+        self.epoch
+    }
+
     pub(super) fn decode(&mut self, bytes: &[u8]) -> Result<Record, BackendError> {
         let result = super::decoder::decode(bytes)
             .map_err(|error| BackendError::new(Operation::Decode, error))
@@ -57,6 +61,7 @@ mod tests {
     #[test]
     fn rejected_bytes_and_old_epochs_keep_typed_sources_and_do_not_poison_the_reader() {
         let mut reader = Reader::new(NonZeroU64::new(7).unwrap());
+        assert_eq!(reader.epoch().get(), 7);
         let error = reader.decode(&[]).unwrap_err();
         assert_eq!(error.operation, Operation::Decode);
         assert!(

@@ -16,7 +16,10 @@ use super::{capabilities, reader::Reader};
 use crate::{
     SessionConfig,
     error::{BackendError, BackendFailure, Operation},
-    observation::Record,
+    observation::{
+        Record,
+        health::{CpuHealth, Health},
+    },
     session::bootstrap::{self, Process, Snapshot},
 };
 
@@ -134,27 +137,20 @@ fn confirm_anchor(bpf: &Ebpf, target: &Process) -> Result<Option<u64>, BackendEr
     Ok(Some(start))
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct Health {
-    /// Live map reads are separate observations, not a coherent snapshot while hooks run.
-    pub(crate) per_cpu: Vec<CpuHealth>,
-    pub(crate) decoder_errors: u64,
-    pub(crate) identity_errors: u64,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct CpuHealth {
-    pub(crate) counters: [u64; STAT_COUNT],
-    pub(crate) rejected_reentry: [u64; GUARD_COUNT - 1],
-    pub(crate) busy: bool,
-}
-
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct Drain {
     pub(crate) consumed: usize,
     pub(crate) delivered: usize,
     /// The caller must continue draining; this does not assert that another record exists.
     pub(crate) budget_exhausted: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum State {
+    Active,
+    Stopped,
+    Drained,
+    StopFailed,
 }
 
 pub(crate) struct Capture {
@@ -165,6 +161,7 @@ pub(crate) struct Capture {
     target: Process,
     anchor_verified: bool,
     identity_errors: u64,
+    state: State,
     pub(crate) bootstrap: Option<Snapshot>,
 }
 
@@ -203,6 +200,7 @@ impl Capture {
             target,
             anchor_verified: false,
             identity_errors: 0,
+            state: State::Active,
             bootstrap: None,
         })
     }
@@ -213,6 +211,7 @@ impl Capture {
 
     fn activate(&mut self, epoch: NonZeroU64) -> Result<(), BackendError> {
         self.target.verify()?;
+        self.state = State::Active;
         self.epoch(epoch.get())
     }
 
@@ -261,6 +260,11 @@ impl Capture {
                 failed.get_or_insert(error);
             }
         }
+        if failed.is_some() || self.state == State::StopFailed {
+            self.state = State::StopFailed;
+        } else {
+            self.state = State::Stopped;
+        }
         failed.map_or(Ok(()), Err)
     }
 
@@ -269,9 +273,15 @@ impl Capture {
         budget: NonZeroUsize,
         mut consume: impl FnMut(Result<Record, BackendError>),
     ) -> Drain {
+        if self.state == State::Drained {
+            self.state = State::Stopped;
+        }
         let mut report = Drain::default();
         for _ in 0..budget.get() {
             let Some(item) = self.ring.next() else {
+                if self.state == State::Stopped {
+                    self.state = State::Drained;
+                }
                 return report;
             };
             let mut record = self.reader.decode(&item);
@@ -330,6 +340,8 @@ impl Capture {
             })
             .collect();
         Ok(Health {
+            epoch: self.reader.epoch(),
+            finalized: self.state == State::Drained,
             per_cpu,
             decoder_errors: self.reader.errors,
             identity_errors: self.identity_errors,

@@ -93,13 +93,15 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
     let mut capture = Capture::open(&config()?, epoch())?;
     let (tid, ticks) = thread::spawn(workload).join().unwrap();
     capture.stop()?;
-    let health = capture.health()?;
+    let before_drain = capture.health()?;
+    assert!(!before_drain.finalized);
     let mut records = Vec::new();
     let first = capture.drain(NonZeroUsize::new(1).unwrap(), |record| records.push(record));
     assert_eq!(
         (first.consumed, first.delivered, first.budget_exhausted),
         (1, 1, true)
     );
+    assert!(!capture.health()?.finalized);
     for _ in 0..4096 {
         let report = capture.drain(NonZeroUsize::new(7).unwrap(), |record| records.push(record));
         assert!(report.consumed <= 7);
@@ -115,8 +117,18 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
         Drain::default()
     );
     let records = records.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let health = capture.health()?;
+    assert!(health.finalized);
+    assert_eq!(health.epoch, epoch());
+    assert_eq!(health.per_cpu, before_drain.per_cpu);
     let stats: Vec<_> = health.per_cpu.iter().map(|cpu| cpu.counters).collect();
     check_accounting(&records, &stats);
+    let mut continuity =
+        crate::engine::stream::Continuity::new(epoch(), health.per_cpu.len().try_into()?).unwrap();
+    for record in &records {
+        continuity.observe(record.meta).unwrap();
+    }
+    continuity.finish(&health).unwrap();
     assert_lifetime(&records, tid, ticks);
     for expected in [WakeKind::Wakeup, WakeKind::WakeupNew, WakeKind::Waking] {
         assert!(
@@ -139,6 +151,61 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
         "production capture: decoded={}, health={health:?}",
         records.len()
     );
+    drop(capture);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn final_health_rejects_failed_wakes_with_no_delivered_or_following_record()
+-> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut capture = Capture::prepared(&config()?, epoch())?;
+    let mut offsets = Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
+        capture.bpf.map_mut("TASK_OFFSETS").unwrap(),
+    )?;
+    let mut invalid = offsets.get(&0, 0)?;
+    invalid[voir_wire::TASK_CPU] = u64::MAX;
+    offsets.set(0, &invalid, 0)?;
+    capture.attach("voir_sched_waking", "sched_waking")?;
+    capture.activate(epoch())?;
+    thread::spawn(workload).join().unwrap();
+    capture.stop()?;
+    assert!(!capture.health()?.finalized);
+    assert_eq!(
+        capture.drain(NonZeroUsize::new(1).unwrap(), |_| panic!(
+            "failed wake delivered"
+        )),
+        Drain::default()
+    );
+    let health = capture.health()?;
+    assert!(health.finalized);
+    assert!(
+        health
+            .per_cpu
+            .iter()
+            .any(|cpu| cpu.counters[voir_wire::STAT_READ_FAILED] > 0)
+    );
+    for cpu in &health.per_cpu {
+        assert_eq!(cpu.counters[voir_wire::STAT_SUBMITTED], 0);
+        assert_eq!(
+            cpu.counters[voir_wire::STAT_ATTEMPTED],
+            cpu.counters[voir_wire::STAT_READ_FAILED]
+        );
+    }
+    let mut continuity =
+        crate::engine::stream::Continuity::new(epoch(), health.per_cpu.len().try_into()?).unwrap();
+    let error = continuity.finish(&health).unwrap_err();
+    assert!(matches!(
+        error,
+        crate::engine::stream::Error::Counter {
+            index: voir_wire::STAT_READ_FAILED,
+            ..
+        }
+    ));
+    println!("final-only wake loss: decoded=0, finalized=true, rejection={error:?}");
     drop(capture);
     assert_eq!(descriptors()?, baseline);
     assert_eq!(ring_mappings()?, mappings);
@@ -217,11 +284,23 @@ fn stop_still_detaches_every_hook_when_disabling_the_epoch_fails() -> Result<(),
     let error = capture.stop().unwrap_err();
     assert_eq!(error.operation, Operation::Configure("SESSION_EPOCH"));
     let before = capture.health()?;
+    assert!(!before.finalized);
     thread::spawn(workload).join().unwrap();
     assert_eq!(capture.health()?, before);
     assert_eq!(capture.links.len(), 0);
-    drop(capture);
+    for _ in 0..4096 {
+        if !capture
+            .drain(NonZeroUsize::new(16).unwrap(), |_| {})
+            .budget_exhausted
+        {
+            break;
+        }
+    }
+    assert!(!capture.health()?.finalized);
     drop(epoch_map);
+    assert!(capture.stop().is_err());
+    assert!(!capture.health()?.finalized);
+    drop(capture);
     assert_eq!(descriptors()?, baseline);
     assert_eq!(ring_mappings()?, mappings);
     Ok(())
@@ -238,9 +317,10 @@ fn production_reader_and_health_expose_saturation_including_trailing_loss()
         thread::spawn(workload).join().unwrap();
     }
     capture.stop()?;
-    let health = capture.health()?;
+    let before_drain = capture.health()?;
+    assert!(!before_drain.finalized);
     assert!(
-        health
+        before_drain
             .per_cpu
             .iter()
             .any(|cpu| cpu.counters[voir_wire::STAT_RESERVATION_FAILED] > 0)
@@ -260,6 +340,8 @@ fn production_reader_and_health_expose_saturation_including_trailing_loss()
         Drain::default()
     );
     let records = records.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let health = capture.health()?;
+    assert!(health.finalized);
     let stats: Vec<_> = health.per_cpu.iter().map(|cpu| cpu.counters).collect();
     check_accounting(&records, &stats);
     let mut last = vec![0; stats.len()];
@@ -274,6 +356,47 @@ fn production_reader_and_health_expose_saturation_including_trailing_loss()
     );
     assert_eq!(health.decoder_errors, 0);
     assert_eq!(health.identity_errors, 0);
+    let mut continuity =
+        crate::engine::stream::Continuity::new(epoch(), health.per_cpu.len().try_into()?).unwrap();
+    let mut first_error = None;
+    for record in &records {
+        if let Err(error) = continuity.observe(record.meta) {
+            first_error = Some(error);
+            break;
+        }
+    }
+    if let Some(error) = first_error {
+        assert!(matches!(
+            error,
+            crate::engine::stream::Error::Sequence { .. }
+        ));
+    } else {
+        assert!(matches!(
+            continuity.finish(&health),
+            Err(crate::engine::stream::Error::Counter {
+                index: voir_wire::STAT_RESERVATION_FAILED,
+                ..
+            })
+        ));
+    }
+    let mut tail =
+        crate::engine::stream::Continuity::new(epoch(), health.per_cpu.len().try_into()?).unwrap();
+    let mut prefix = vec![0; health.per_cpu.len()];
+    for record in &records {
+        let cpu = usize::try_from(record.meta.cpu)?;
+        if record.meta.sequence.get() == prefix[cpu] + 1 {
+            tail.observe(record.meta).unwrap();
+            prefix[cpu] += 1;
+        }
+    }
+    let tail_error = tail.finish(&health).unwrap_err();
+    assert!(matches!(
+        tail_error,
+        crate::engine::stream::Error::Counter {
+            index: voir_wire::STAT_RESERVATION_FAILED,
+            ..
+        }
+    ));
     println!(
         "production saturation: decoded={}, per_cpu={stats:?}",
         records.len()

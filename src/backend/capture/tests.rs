@@ -98,6 +98,7 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
             .all(|cpu| !cpu.busy && cpu.rejected_reentry == [0; GUARD_COUNT - 1])
     );
     assert_eq!(health.decoder_errors, 0);
+    assert_eq!(health.identity_errors, 0);
     thread::sleep(Duration::from_millis(20));
     assert_eq!(capture.health()?, health);
     println!(
@@ -235,11 +236,305 @@ fn production_reader_and_health_expose_saturation_including_trailing_loss()
             .any(|(cpu, last)| cpu[voir_wire::STAT_ATTEMPTED] > *last)
     );
     assert_eq!(health.decoder_errors, 0);
+    assert_eq!(health.identity_errors, 0);
     println!(
         "production saturation: decoded={}, per_cpu={stats:?}",
         records.len()
     );
     drop(capture);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+struct Child(std::process::Child);
+
+impl Child {
+    fn start() -> io::Result<Self> {
+        std::process::Command::new("/system/bin/sleep")
+            .arg("30")
+            .spawn()
+            .map(Self)
+    }
+
+    fn config(&self) -> SessionConfig {
+        SessionConfig::new(crate::Target::process(i32::try_from(self.0.id()).unwrap()).unwrap())
+    }
+
+    fn terminate(&mut self) -> io::Result<()> {
+        self.0.kill()?;
+        self.0.wait()?;
+        Ok(())
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn startup_rejects_an_exited_target_and_death_after_attachment_cleans_up()
+-> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut child = Child::start()?;
+    let config = child.config();
+    let mut capture = Capture::prepared(&config, epoch())?;
+    for (name, hook) in HOOKS {
+        capture.attach(name, hook)?;
+    }
+    child.terminate()?;
+    let error = capture.activate(epoch()).unwrap_err();
+    assert_eq!(error.operation, Operation::VerifyTarget);
+    assert!(matches!(
+        error.source().unwrap().downcast_ref(),
+        Some(crate::error::TargetFailure::Lost { .. })
+    ));
+    assert!(
+        capture
+            .health()?
+            .per_cpu
+            .iter()
+            .all(|cpu| cpu.counters == [0; STAT_COUNT])
+    );
+    drop(capture);
+    let error = Capture::open(&config, epoch())
+        .err()
+        .expect("dead target opened");
+    assert_eq!(error.operation, Operation::OpenTarget);
+    assert!(matches!(
+        error.source().unwrap().downcast_ref(),
+        Some(crate::error::TargetFailure::Lost { .. })
+    ));
+    drop(child);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn a_live_capture_reports_target_death_through_the_pinned_proc_directory()
+-> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut child = Child::start()?;
+    let mut capture = Capture::open(&child.config(), epoch())?;
+    capture.verify_target()?;
+    child.terminate()?;
+    let error = capture.verify_target().unwrap_err();
+    assert_eq!(error.operation, Operation::VerifyTarget);
+    assert!(matches!(
+        error.source().unwrap().downcast_ref(),
+        Some(crate::error::TargetFailure::Lost { .. })
+    ));
+    capture.stop()?;
+    drop(capture);
+    drop(child);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn a_nonleader_thread_cannot_be_opened_as_a_process_target() -> Result<(), Box<dyn Error>> {
+    use std::sync::mpsc;
+    let baseline = descriptors()?;
+    thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+        let (ready, ids) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            ready.send(workload().0).unwrap();
+            let _ = wait.recv();
+        });
+        let tid = ids.recv()?;
+        let config = SessionConfig::new(crate::Target::process(i32::try_from(tid)?)?);
+        let error = Capture::open(&config, epoch())
+            .err()
+            .expect("nonleader target opened");
+        assert_eq!(error.operation, Operation::OpenTarget);
+        assert!(matches!(error.source().unwrap().downcast_ref(),
+            Some(crate::error::TargetFailure::NotProcess { pid, tgid })
+            if *pid == tid && *tgid == std::process::id()));
+        drop(release);
+        Ok(())
+    })?;
+    assert_eq!(descriptors()?, baseline);
+    Ok(())
+}
+
+#[test]
+fn bootstrap_capacity_failure_detaches_the_already_active_hooks() -> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let error = Capture::open(&config()?.with_max_threads(1)?, epoch())
+        .err()
+        .expect("test process has a libtest main and worker thread");
+    assert_eq!(error.operation, Operation::Bootstrap);
+    assert!(matches!(
+        error.source().unwrap().downcast_ref(),
+        Some(crate::error::TargetFailure::ThreadLimit(1))
+    ));
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn birth_range_rejects_a_target_before_the_first_event_without_creating_an_anchor()
+-> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut capture = Capture::prepared(&config()?, epoch())?;
+    Array::<_, [u64; 2]>::try_from(capture.bpf.map_mut("TARGET_START_RANGE").unwrap())?.set(
+        0,
+        &[0, 1],
+        0,
+    )?;
+    for (name, hook) in HOOKS {
+        capture.attach(name, hook)?;
+    }
+    capture.activate(epoch())?;
+    thread::spawn(workload).join().unwrap();
+    capture.stop()?;
+    assert_eq!(confirm_anchor(&capture.bpf, &capture.target)?, None);
+    assert!(
+        capture
+            .health()?
+            .per_cpu
+            .iter()
+            .all(|cpu| cpu.counters[voir_wire::STAT_ATTEMPTED] == 0)
+    );
+    assert_eq!(
+        capture.drain(NonZeroUsize::new(1).unwrap(), |_| panic!(
+            "wrong birth selected"
+        )),
+        Drain::default()
+    );
+    drop(capture);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_kernel_birth_is_rejected_before_any_record_is_delivered()
+-> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut capture = Capture::prepared(&config()?, epoch())?;
+    for (name, hook) in HOOKS {
+        capture.attach(name, hook)?;
+    }
+    capture.activate(epoch())?;
+    thread::spawn(workload).join().unwrap();
+    capture.stop()?;
+    let operation = Operation::VerifyTarget;
+    HashMap::<_, u32, u64>::try_from(capture.bpf.map_mut("TARGET_START").unwrap())?.insert(
+        &0,
+        &u64::MAX,
+        0,
+    )?;
+    let mut errors = 0;
+    let report = capture.drain(NonZeroUsize::new(4096).unwrap(), |record| {
+        let error = record.expect_err("unverified record delivered");
+        assert_eq!(error.operation, operation);
+        assert!(matches!(
+            error.source().unwrap().downcast_ref(),
+            Some(crate::error::TargetFailure::Changed { .. })
+        ));
+        errors += 1;
+    });
+    assert!(errors > 0);
+    assert_eq!(report.delivered, 0);
+    assert_eq!(capture.health()?.identity_errors, errors);
+    drop(capture);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn bootstrap_keeps_preexisting_threads_and_events_during_concurrent_thread_churn()
+-> Result<(), Box<dyn Error>> {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let barrier = Arc::new(Barrier::new(9));
+    let (sender, receiver) = mpsc::channel();
+    let mut workers = Vec::new();
+    for _ in 0..8 {
+        let barrier = Arc::clone(&barrier);
+        let sender = sender.clone();
+        workers.push(thread::spawn(move || {
+            sender.send(workload()).unwrap();
+            drop(sender);
+            barrier.wait();
+        }));
+    }
+    drop(sender);
+    let identities: Vec<_> = receiver.iter().collect();
+    let running = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&running);
+    let churn = thread::spawn(move || {
+        while flag.load(Ordering::Relaxed) {
+            thread::spawn(workload).join().unwrap();
+        }
+    });
+    let result = Capture::open(&config()?, epoch());
+    running.store(false, Ordering::Relaxed);
+    barrier.wait();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    churn.join().unwrap();
+    let mut capture = result?;
+    capture.stop()?;
+    let snapshot = capture.bootstrap.take().unwrap();
+    for (tid, ticks) in &identities {
+        let sample = snapshot
+            .threads
+            .iter()
+            .find(|sample| sample.tid == *tid)
+            .expect("preexisting blocked thread absent from snapshot");
+        assert_eq!(sample.start_ticks, *ticks);
+        assert!(
+            snapshot.started_at <= sample.sampled_at && sample.sampled_at <= snapshot.finished_at
+        );
+    }
+    let mut records = Vec::new();
+    let report = capture.drain(NonZeroUsize::new(30_000).unwrap(), |record| {
+        records.push(record);
+    });
+    assert!(!report.budget_exhausted);
+    let records = records.into_iter().collect::<Result<Vec<_>, _>>()?;
+    for (tid, ticks) in &identities {
+        assert!(records.iter().any(|record| matches!(record.event,
+            Event::Exit { task: crate::observation::TaskIdentity::Thread { tid: observed, start_boottime_ns: Some(start), .. } }
+                if observed.get() == *tid && start.get() / 10_000_000 == *ticks)));
+    }
+    let health = capture.health()?;
+    let stats: Vec<_> = health.per_cpu.iter().map(|cpu| cpu.counters).collect();
+    check_accounting(&records, &stats);
+    assert_eq!(health.identity_errors, 0);
+    println!(
+        "bootstrap: threads={}, vanished={}, records={}, range={:?}",
+        snapshot.threads.len(),
+        snapshot.vanished,
+        records.len(),
+        capture.target.birth_window()?
+    );
+    drop(capture);
+    drop(receiver);
+    drop(identities);
+    drop(barrier);
+    drop(running);
     assert_eq!(descriptors()?, baseline);
     assert_eq!(ring_mappings()?, mappings);
     Ok(())

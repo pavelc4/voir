@@ -62,6 +62,17 @@ fn an_elf_bpf_program_is_accepted_without_treating_it_as_load_evidence() {
 }
 
 #[test]
+fn compiler_stack_arguments_using_r11_are_rejected_before_loading() {
+    for register in [0x1b, 0xb1] {
+        let mut code = CODE.to_vec();
+        code[..8].copy_from_slice(&[0x7b, register, 0xf8, 0xff, 0, 0, 0, 0]);
+        let error = validate_object(&fixture(Architecture::Bpf, Endianness::Little, &code, true))
+            .unwrap_err();
+        assert!(error.to_string().contains("unsupported BPF register"));
+    }
+}
+
+#[test]
 fn arbitrary_and_truncated_objects_are_rejected() {
     let bytes = fixture(Architecture::Bpf, Endianness::Little, CODE, true);
     assert!(validate_object(b"not an object").is_err());

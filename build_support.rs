@@ -117,6 +117,14 @@ pub fn validate_object(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
         if section.kind() != SectionKind::Text || code.is_empty() || !code.len().is_multiple_of(8) {
             return Err(format!("{section_name} contains no complete BPF instructions").into());
         }
+        if code
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .any(|instruction| instruction[1] & 0x0f > 10 || instruction[1] >> 4 > 10)
+        {
+            return Err(format!("{section_name} contains an unsupported BPF register").into());
+        }
         let symbol = file
             .symbols()
             .find(|symbol| symbol.name() == Ok(program))

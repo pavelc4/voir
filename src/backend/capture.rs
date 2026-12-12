@@ -7,7 +7,7 @@ use std::{
 
 use aya::{
     Ebpf, EbpfLoader,
-    maps::{Array, MapData, PerCpuArray, RingBuf},
+    maps::{Array, HashMap, MapData, MapError, PerCpuArray, RingBuf},
     programs::{RawTracePoint, raw_trace_point::RawTracePointLinkId},
 };
 use voir_wire::{GUARD_COUNT, STAT_COUNT, TASK_OFFSET_COUNT};
@@ -17,6 +17,7 @@ use crate::{
     SessionConfig,
     error::{BackendError, BackendFailure, Operation},
     observation::Record,
+    session::bootstrap::{self, Process, Snapshot},
 };
 
 pub(super) const HOOKS: [(&str, &str); 6] = [
@@ -30,13 +31,20 @@ pub(super) const HOOKS: [(&str, &str); 6] = [
 
 unsafe extern "C" {
     fn getpagesize() -> i32;
+    fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
 }
 
 fn missing(operation: Operation, name: &'static str) -> BackendError {
     BackendError::new(operation, BackendFailure::Missing(name))
 }
 
-pub(super) fn prepare(config: &SessionConfig) -> Result<Ebpf, BackendError> {
+pub(super) fn target(config: &SessionConfig) -> Result<Process, BackendError> {
+    // SAFETY: Bionic defines _SC_CLK_TCK as 6; sysconf takes no pointers or ownership.
+    let tick_ns = bootstrap::tick_ns(unsafe { sysconf(6) })?;
+    Process::open(config.target(), tick_ns)
+}
+
+pub(super) fn prepare(config: &SessionConfig, target: &Process) -> Result<Ebpf, BackendError> {
     let release = fs::read_to_string("/proc/sys/kernel/osrelease")
         .map_err(|error| BackendError::new(Operation::KernelRelease, error))?;
     capabilities::kernel_release(&release)?;
@@ -69,6 +77,16 @@ pub(super) fn prepare(config: &SessionConfig) -> Result<Ebpf, BackendError> {
     )
     .and_then(|mut map| map.set(0, &config.target().pid().unsigned_abs(), 0))
     .map_err(|error| BackendError::new(operation, error))?;
+    let operation = Operation::Configure("TARGET_START_RANGE");
+    let range = target
+        .birth_window()
+        .map_err(|error| BackendError::new(operation, error))?;
+    Array::<_, [u64; 2]>::try_from(
+        bpf.map_mut("TARGET_START_RANGE")
+            .ok_or_else(|| missing(operation, "TARGET_START_RANGE"))?,
+    )
+    .and_then(|mut map| map.set(0, &range, 0))
+    .map_err(|error| BackendError::new(operation, error))?;
     for (name, _) in HOOKS {
         let operation = Operation::LoadProgram(name);
         let program: &mut RawTracePoint = bpf
@@ -90,11 +108,31 @@ fn load_object(bytes: &[u8], capacity: u32) -> Result<Ebpf, BackendError> {
         .map_err(|error| BackendError::new(Operation::LoadObject, error))
 }
 
+fn confirm_anchor(bpf: &Ebpf, target: &Process) -> Result<Option<u64>, BackendError> {
+    let operation = Operation::VerifyTarget;
+    let anchor = HashMap::<_, u32, u64>::try_from(
+        bpf.map("TARGET_START")
+            .ok_or_else(|| missing(operation, "TARGET_START"))?,
+    )
+    .and_then(|map| map.get(&0, 0));
+    let start = match anchor {
+        Ok(start) => start,
+        Err(MapError::KeyNotFound) => return Ok(None),
+        Err(error) => return Err(BackendError::new(operation, error)),
+    };
+    target
+        .verify_birth(start)
+        .map_err(|error| BackendError::new(operation, error))?;
+    target.verify()?;
+    Ok(Some(start))
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Health {
     /// Live map reads are separate observations, not a coherent snapshot while hooks run.
     pub(crate) per_cpu: Vec<CpuHealth>,
     pub(crate) decoder_errors: u64,
+    pub(crate) identity_errors: u64,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -117,6 +155,10 @@ pub(crate) struct Capture {
     ring: RingBuf<MapData>,
     reader: Reader,
     links: Vec<(&'static str, RawTracePointLinkId)>,
+    target: Process,
+    anchor_verified: bool,
+    identity_errors: u64,
+    pub(crate) bootstrap: Option<Snapshot>,
 }
 
 impl Capture {
@@ -125,12 +167,15 @@ impl Capture {
         for (name, hook) in HOOKS {
             capture.attach(name, hook)?;
         }
-        capture.epoch(epoch.get())?;
+        capture.activate(epoch)?;
+        capture.bootstrap = Some(capture.target.snapshot(config.max_threads())?);
+        capture.anchor_verified = confirm_anchor(&capture.bpf, &capture.target)?.is_some();
         Ok(capture)
     }
 
     fn prepared(config: &SessionConfig, epoch: NonZeroU64) -> Result<Self, BackendError> {
-        let mut bpf = prepare(config)?;
+        let target = target(config)?;
+        let mut bpf = prepare(config, &target)?;
         let map = bpf
             .take_map("EVENTS")
             .ok_or_else(|| missing(Operation::Ring, "EVENTS"))?;
@@ -141,7 +186,20 @@ impl Capture {
             ring,
             reader: Reader::new(epoch),
             links: Vec::with_capacity(HOOKS.len()),
+            target,
+            anchor_verified: false,
+            identity_errors: 0,
+            bootstrap: None,
         })
+    }
+
+    pub(crate) fn verify_target(&self) -> Result<(), BackendError> {
+        self.target.verify()
+    }
+
+    fn activate(&mut self, epoch: NonZeroU64) -> Result<(), BackendError> {
+        self.target.verify()?;
+        self.epoch(epoch.get())
     }
 
     fn attach(&mut self, name: &'static str, hook: &'static str) -> Result<(), BackendError> {
@@ -202,7 +260,18 @@ impl Capture {
             let Some(item) = self.ring.next() else {
                 return report;
             };
-            let record = self.reader.decode(&item);
+            let mut record = self.reader.decode(&item);
+            if record.is_ok() && !self.anchor_verified {
+                match confirm_anchor(&self.bpf, &self.target) {
+                    Ok(Some(_)) => self.anchor_verified = true,
+                    result => {
+                        self.identity_errors = self.identity_errors.saturating_add(1);
+                        record = Err(result.err().unwrap_or_else(|| {
+                            missing(Operation::VerifyTarget, "TARGET_START anchor")
+                        }));
+                    }
+                }
+            }
             report.consumed += 1;
             report.delivered += usize::from(record.is_ok());
             consume(record);
@@ -249,6 +318,7 @@ impl Capture {
         Ok(Health {
             per_cpu,
             decoder_errors: self.reader.errors,
+            identity_errors: self.identity_errors,
         })
     }
 }

@@ -40,7 +40,8 @@ fn load_probe(ring_bytes: u32) -> Result<Ebpf, Box<dyn Error>> {
     assert_eq!(uid.split_whitespace().nth(2), Some("0"));
     let target = crate::Target::process(i32::try_from(std::process::id())?)?;
     let config = crate::SessionConfig::new(target).with_ring_buffer_bytes(ring_bytes)?;
-    Ok(super::capture::prepare(&config)?)
+    let target = super::capture::target(&config)?;
+    Ok(super::capture::prepare(&config, &target)?)
 }
 
 fn enable(bpf: &mut Ebpf) -> Result<(), Box<dyn Error>> {
@@ -612,6 +613,14 @@ fn target_death_stops_delivery_while_other_processes_keep_running() -> Result<()
     let pid = child.id();
     Array::<_, u32>::try_from(bpf.map_mut("TARGET_TGID").ok_or("missing target")?)?
         .set(0, &pid, 0)?;
+    let config = crate::SessionConfig::new(crate::Target::process(i32::try_from(pid)?)?);
+    let target = super::capture::target(&config)?;
+    Array::<_, [u64; 2]>::try_from(
+        bpf.map_mut("TARGET_START_RANGE")
+            .ok_or("missing birth range")?,
+    )?
+    .set(0, &target.birth_window()?, 0)?;
+    drop(target);
     enable(&mut bpf)?;
     let links = attach_all(&mut bpf)?;
     assert!(child.wait()?.success());

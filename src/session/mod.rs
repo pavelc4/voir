@@ -1,5 +1,20 @@
 mod config;
 mod target;
 
+#[cfg(any(
+    all(test, any(target_os = "linux", target_os = "android")),
+    all(
+        feature = "ebpf",
+        target_os = "android",
+        target_arch = "aarch64",
+        target_endian = "little"
+    )
+))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Bootstrap metadata precedes the scheduler engine")
+)]
+pub(crate) mod bootstrap;
+
 pub use config::SessionConfig;
 pub use target::Target;

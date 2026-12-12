@@ -39,11 +39,31 @@ scheduler/lifecycle records. A private decoder validates their bytes before
 constructing observation values. Wire types and decoded records are not public
 `voir` APIs. Records preserve source monotonic time, CPU, attempt sequence, epoch,
 and task TID/TGID/boot-time birth metadata. Idle remains scoped to its source CPU.
-The filter selects one TGID and pins its leader's birth time at the first observed
-event, then rejects different process lifetimes. Thread churn needs no per-thread
-kernel map. Fork records can include a child process without following it as a
-target. This does not reconcile an initial `/proc` snapshot or validate process
-identity before that first event; bootstrap and target-loss reporting are pending.
+
+The backend opens and retains the target's `/proc` directory before loading,
+checks its TGID and birth, and verifies it again after attachment and before
+activation. A nonleader TID, exiting target, changed birth, malformed proc data,
+or read failure returns an internal typed error. Later checks use the retained
+directory so a reused numeric PID cannot redirect them to a replacement.
+
+The target filter first checks the leader's boot-time birth against the full
+tick interval from `/proc/<pid>/stat`, using Bionic's clock tick rate. It then
+anchors the exact nanosecond birth at the first selected event. The backend
+confirms that anchor before delivering records. An unconfirmed anchor whose
+original process has already died produces identity errors and no accepted
+records. Once confirmed, the immutable anchor rejects later process lifetimes.
+Task identities come directly from the kernel without a thread membership map.
+A fork record can include a child process without extending selection to it;
+switch records can include the other scheduled task. Idle TID 0 is per CPU.
+
+After activation, bootstrap enumerates `/proc/<pid>/task` while lifecycle records
+remain in the bounded ring. Each sample has a coarse start tick and read time,
+with overall enumeration bounds and a count of threads that vanished. The thread
+limit bounds directory entries examined, including vanished entries; exceeding it
+fails startup and releases the capture resources. Snapshot identities do not
+establish scheduler state or an atomic view. Merging snapshot and lifecycle
+history, handling TID reuse, and periodic target checks belong to the future
+reducer/session. The internal backend provides an explicit target check now.
 
 Per-CPU counters distinguish submitted records, reservation failures, field-read
 failures, and invalid fields. Sequences advance after target selection and before
@@ -54,8 +74,9 @@ An interrupting raw hook cannot borrow another hook's active per-CPU counters:
 a guard rejects it and counts the rejection separately by hook kind, before
 target selection. These health counters cover rejected cross-hook reentry;
 kernel suppression of same-program recursion is not yet read by the backend.
-Health reads expose these counters and decoder/epoch failures. Reads while hooks
-run are separate observations; stop capture before reconciling final counters.
+Health reads expose these counters, decoder/epoch failures, and rejected identity
+confirmations. Reads while hooks run are separate observations; stop capture
+before reconciling final counters.
 Stopping attempts every detachment even if disabling the epoch fails. Dropping
 the owner releases its resources, including after partial initialization failure.
 See the wire crate's rustdoc for field and clock semantics.
@@ -140,7 +161,11 @@ verify disabled capture, detachment, Drop, and FD/mapping cleanup after successf
 and partial failed attachment. Additional backend tests verify borrowed descriptor
 ownership, empty drains, continuation after a drain budget, final loss counters,
 repeated stop, missing health maps, and attachment failures at the first, middle,
-or last hook. Stop failure also verifies that every hook detaches. Target bootstrap,
-support reporting, the scheduler reducer, and the public session remain pending.
+or last hook. Stop failure also verifies that every hook detaches. Bootstrap cases
+exercise concurrent thread churn, preexisting thread identities, target death
+before activation, bounded enumeration failure, and rejected birth ranges/anchors.
+Host fixtures cover malformed proc data, unusual names, truncation, overflow,
+coarse birth bounds, vanished threads, and typed read failures. Public support
+reporting, the scheduler reducer, and the public session remain pending.
 These tests require working BPF permissions and fail if loading or attachment
 fails. `--no-default-features` tests only the portable contracts.

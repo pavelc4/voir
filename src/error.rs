@@ -58,6 +58,10 @@ impl std::error::Error for Error {}
 )]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Operation {
+    ClockTicks,
+    OpenTarget,
+    VerifyTarget,
+    Bootstrap,
     KernelRelease,
     PageSize,
     RingCapacity,
@@ -152,3 +156,100 @@ impl fmt::Display for BackendFailure {
 }
 
 impl std::error::Error for BackendFailure {}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "ebpf",
+        target_os = "android",
+        target_arch = "aarch64",
+        target_endian = "little"
+    )
+))]
+#[derive(Debug)]
+pub(crate) enum TargetFailure {
+    Lost {
+        pid: u32,
+        source: Option<std::io::Error>,
+    },
+    Read {
+        pid: u32,
+        file: &'static str,
+        source: std::io::Error,
+    },
+    Invalid {
+        pid: u32,
+        field: &'static str,
+    },
+    NotProcess {
+        pid: u32,
+        tgid: u32,
+    },
+    Changed {
+        pid: u32,
+        expected_ticks: u64,
+        actual_ticks: u64,
+    },
+    ThreadLimit(u32),
+    ClockTicks(i64),
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "ebpf",
+        target_os = "android",
+        target_arch = "aarch64",
+        target_endian = "little"
+    )
+))]
+impl fmt::Display for TargetFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lost { pid, .. } => write!(formatter, "target process {pid} is gone or exiting"),
+            Self::Read { pid, file, source } => {
+                write!(formatter, "read /proc/{pid}/{file}: {source}")
+            }
+            Self::Invalid { pid, field } => write!(formatter, "invalid /proc/{pid} {field}"),
+            Self::NotProcess { pid, tgid } => {
+                write!(formatter, "target {pid} is a thread of process {tgid}")
+            }
+            Self::Changed {
+                pid,
+                expected_ticks,
+                actual_ticks,
+            } => write!(
+                formatter,
+                "target {pid} birth changed from tick {expected_ticks} to {actual_ticks}"
+            ),
+            Self::ThreadLimit(limit) => {
+                write!(formatter, "bootstrap exceeds the {limit} thread limit")
+            }
+            Self::ClockTicks(ticks) => {
+                write!(formatter, "unsupported clock ticks per second: {ticks}")
+            }
+        }
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "ebpf",
+        target_os = "android",
+        target_arch = "aarch64",
+        target_endian = "little"
+    )
+))]
+impl std::error::Error for TargetFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Lost {
+                source: Some(source),
+                ..
+            }
+            | Self::Read { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

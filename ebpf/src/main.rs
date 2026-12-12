@@ -42,6 +42,9 @@ static SESSION_EPOCH: Array<u64> = Array::with_max_entries(1, 0);
 static TARGET_TGID: Array<u32> = Array::with_max_entries(1, 0);
 
 #[map]
+static TARGET_START_RANGE: Array<[u64; 2]> = Array::with_max_entries(1, 0);
+
+#[map]
 static TASK_OFFSETS: Array<Offsets> = Array::with_max_entries(1, 0);
 
 #[map]
@@ -124,8 +127,19 @@ fn identity(pointer: u64, offsets: &Offsets) -> Result<Task, ()> {
     })
 }
 
-fn selected(pointer: u64, task: Task, target: u32, offsets: &Offsets, stats: &mut Stats) -> bool {
-    if task.tgid != target {
+#[expect(
+    clippy::inline_always,
+    reason = "LLVM argument promotion exceeds BPF's five-register ABI unless this helper is inlined"
+)]
+#[inline(always)]
+fn selected(
+    pointer: u64,
+    task_tgid: u32,
+    target: u32,
+    offsets: &Offsets,
+    stats: &mut Stats,
+) -> bool {
+    if task_tgid != target {
         return false;
     }
     let start = (|| {
@@ -136,6 +150,13 @@ fn selected(pointer: u64, task: Task, target: u32, offsets: &Offsets, stats: &mu
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return false;
     };
+    let Some(range) = TARGET_START_RANGE.get(0) else {
+        stats[STAT_MAP_FAILED] = stats[STAT_MAP_FAILED].saturating_add(1);
+        return false;
+    };
+    if start < range[0] || start >= range[1] {
+        return false;
+    }
     // SAFETY: Anchor values are immutable after insertion and are never deleted during capture.
     if let Some(recorded) = unsafe { TARGET_START.get(&0) }.copied() {
         return recorded == start;
@@ -194,8 +215,8 @@ pub fn voir_sched_switch(context: RawTracePointContext) -> u32 {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(prev_pointer, prev, target, &offsets, &mut stats)
-        && !selected(next_pointer, next, target, &offsets, &mut stats)
+    if !selected(prev_pointer, prev.tgid, target, &offsets, &mut stats)
+        && !selected(next_pointer, next.tgid, target, &offsets, &mut stats)
     {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
@@ -245,8 +266,8 @@ pub fn voir_sched_fork(context: RawTracePointContext) -> u32 {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(parent_pointer, parent, target, &offsets, &mut stats)
-        && !selected(child_pointer, child, target, &offsets, &mut stats)
+    if !selected(parent_pointer, parent.tgid, target, &offsets, &mut stats)
+        && !selected(child_pointer, child.tgid, target, &offsets, &mut stats)
     {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
@@ -282,7 +303,7 @@ pub fn voir_sched_exit(context: RawTracePointContext) -> u32 {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(pointer, task, target, &offsets, &mut stats) {
+    if !selected(pointer, task.tgid, target, &offsets, &mut stats) {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
     }
@@ -305,7 +326,7 @@ fn wake(context: &RawTracePointContext, kind: u16) -> u32 {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(pointer, task, target, &offsets, &mut stats) {
+    if !selected(pointer, task.tgid, target, &offsets, &mut stats) {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
     }

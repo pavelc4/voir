@@ -198,6 +198,149 @@ fn consumer_can_open_stop_drain_query_and_close_a_session() -> Result<(), Box<dy
     target_arch = "aarch64",
     target_endian = "little"
 ))]
+mod idle_poll_measurement {
+    use super::{Duration, NonZeroUsize, Session, SessionConfig, Target};
+    use std::{
+        fs,
+        process::{Child, Command},
+        time::Instant,
+    };
+
+    const IDLE_POLL_CHILD: &str = "VOIR_IDLE_POLL_CHILD";
+
+    struct IdleTarget(Child);
+
+    impl Drop for IdleTarget {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn process_cpu_ticks() -> Result<u64, Box<dyn std::error::Error>> {
+        let stat = fs::read_to_string("/proc/self/stat")?;
+        let fields = stat
+            .rsplit_once(')')
+            .ok_or("missing process stat command delimiter")?
+            .1
+            .split_whitespace();
+        let mut cpu_fields = fields.skip(11);
+        let user: u64 = cpu_fields.next().ok_or("missing user CPU ticks")?.parse()?;
+        let system: u64 = cpu_fields
+            .next()
+            .ok_or("missing system CPU ticks")?
+            .parse()?;
+        Ok(user + system)
+    }
+
+    fn clock_ticks_per_second() -> Result<u64, Box<dyn std::error::Error>> {
+        let output = Command::new("/system/bin/getconf")
+            .arg("CLK_TCK")
+            .output()?;
+        assert!(output.status.success());
+        let ticks = String::from_utf8(output.stdout)?.trim().parse()?;
+        assert!(ticks > 0);
+        Ok(ticks)
+    }
+
+    #[test]
+    fn consumer_poll_waits_for_an_idle_target_without_busy_spinning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::env::var_os(IDLE_POLL_CHILD).is_some() {
+            return measure_idle_poll();
+        }
+
+        let output = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "idle_poll_measurement::consumer_poll_waits_for_an_idle_target_without_busy_spinning",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(IDLE_POLL_CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"),
+            "{stdout}"
+        );
+        let evidence = stdout
+            .lines()
+            .find_map(|line| {
+                line.split_once("idle poll measurement:")
+                    .map(|(_, measurement)| format!("idle poll measurement:{measurement}"))
+            })
+            .ok_or("missing idle poll measurement")?;
+        println!("{evidence}");
+        Ok(())
+    }
+
+    fn measure_idle_poll() -> Result<(), Box<dyn std::error::Error>> {
+        const POLL_COUNT: usize = 6;
+        const TIMEOUT: Duration = Duration::from_millis(200);
+
+        let child = Command::new("/system/bin/sleep").arg("30").spawn()?;
+        let target = IdleTarget(child);
+        let pid = i32::try_from(target.0.id())?;
+        let config = SessionConfig::new(Target::process(pid)?);
+        let mut session = Session::open(config)?;
+        let budget = NonZeroUsize::new(16).unwrap();
+
+        let warmup = session.poll(Duration::from_millis(50), 0, budget)?;
+        assert_eq!(warmup.records_consumed(), 0);
+        let ticks_per_second = clock_ticks_per_second()?;
+        let cpu_before = process_cpu_ticks()?;
+        let total_started = Instant::now();
+        let mut samples_us = Vec::with_capacity(POLL_COUNT);
+
+        for _ in 0..POLL_COUNT {
+            let started = Instant::now();
+            let turn = session.poll(TIMEOUT, 0, budget)?;
+            let elapsed = started.elapsed();
+            assert_eq!(turn.records_consumed(), 0);
+            assert!(!turn.capture_budget_exhausted());
+            assert!(!turn.stream_pending());
+            assert!(
+                elapsed >= Duration::from_millis(180),
+                "poll returned early: {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "poll exceeded scheduling bound: {elapsed:?}"
+            );
+            samples_us.push(elapsed.as_micros());
+        }
+
+        let wall = total_started.elapsed();
+        let cpu_ticks = process_cpu_ticks()?
+            .checked_sub(cpu_before)
+            .ok_or("CPU ticks moved backward")?;
+        let cpu_ns = u128::from(cpu_ticks) * 1_000_000_000 / u128::from(ticks_per_second);
+        assert!(
+            cpu_ns < wall.as_nanos() / 10,
+            "idle poll used too much CPU: cpu={cpu_ns}ns, wall={}ns",
+            wall.as_nanos()
+        );
+
+        println!(
+            "idle poll measurement: polls={POLL_COUNT}, timeout_us={}, samples_us={samples_us:?}, wall_ns={}, cpu_ticks={cpu_ticks}, clock_ticks_per_second={ticks_per_second}, cpu_ns={cpu_ns}",
+            TIMEOUT.as_micros(),
+            wall.as_nanos()
+        );
+        session.close()?;
+        drop(target);
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
 #[test]
 fn consumer_can_drop_a_session() -> Result<(), Box<dyn std::error::Error>> {
     let target = Target::process(i32::try_from(std::process::id())?)?;

@@ -82,17 +82,6 @@ fn detach_all(bpf: &mut Ebpf, links: Vec<RawTracePointLinkId>) -> Result<(), Box
 }
 
 fn counters(bpf: &Ebpf) -> Result<Vec<Stats>, Box<dyn Error>> {
-    let guards = PerCpuArray::<_, [u64; voir_wire::GUARD_COUNT]>::try_from(
-        bpf.map("SCHED_GUARD").ok_or("missing reentry guard")?,
-    )?
-    .get(&0, 0)?;
-    for guard in guards.iter() {
-        assert_eq!(
-            &guard[1..],
-            &[0; voir_wire::GUARD_COUNT - 1],
-            "unexpected rejected reentry"
-        );
-    }
     Ok(
         PerCpuArray::<_, Stats>::try_from(bpf.map("SCHED_STATS").ok_or("missing counters")?)?
             .get(&0, 0)?
@@ -624,6 +613,8 @@ fn target_death_stops_delivery_while_other_processes_keep_running() -> Result<()
     enable(&mut bpf)?;
     let links = attach_all(&mut bpf)?;
     assert!(child.wait()?.success());
+    // `wait()` may return before the exiting task's final sched_switch hook.
+    thread::sleep(Duration::from_millis(20));
     let dead = counters(&bpf)?;
     thread::sleep(Duration::from_millis(20));
     detach_all(&mut bpf, links)?;

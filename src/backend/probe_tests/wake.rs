@@ -75,6 +75,7 @@ fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
     enable(&mut bpf)?;
     let links = attach_all(&mut bpf)?;
     let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     let worker = thread::spawn(move || {
         let _affinity = Affinity::pin(target).unwrap();
@@ -84,19 +85,23 @@ fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
         let ticks: u64 = fields.split_whitespace().nth(19).unwrap().parse().unwrap();
         ready_tx.send((tid, ticks)).unwrap();
         for _ in 0..16 {
-            thread::park_timeout(Duration::from_secs(3));
-            done_tx.send(()).unwrap();
+            if release_rx.recv().is_err() || done_tx.send(()).is_err() {
+                return;
+            }
         }
     });
     let (tid, ticks) = ready_rx.recv_timeout(Duration::from_secs(2))?;
+    wait_until_sleeping(tid)?;
+    let mut records = drain(&mut ring, 30_000)?;
+    let initial_records = records.len();
     for _ in 0..16 {
         wait_until_sleeping(tid)?;
-        worker.thread().unpark();
+        release_tx.send(())?;
         done_rx.recv_timeout(Duration::from_secs(2))?;
     }
     worker.join().unwrap();
     detach_all(&mut bpf, links)?;
-    let records = drain(&mut ring, 30_000)?;
+    records.extend(drain(&mut ring, 30_000)?);
     assert!(ring.next().is_none());
     let stats = counters(&bpf)?;
     check_accounting(&records, &stats);
@@ -110,7 +115,7 @@ fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
         })
         .unwrap();
     let mut counts = [0; 3];
-    for record in &records {
+    for (index, record) in records.iter().enumerate() {
         if let Event::Wake {
             task,
             kind,
@@ -126,13 +131,17 @@ fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
             match kind {
                 WakeKind::WakeupNew => counts[0] += 1,
                 WakeKind::Waking => {
-                    assert_eq!(record.meta.cpu, source);
                     assert_eq!(target_cpu, target);
-                    counts[1] += 1;
+                    if index >= initial_records {
+                        assert_eq!(record.meta.cpu, source);
+                        counts[1] += 1;
+                    }
                 }
                 WakeKind::Wakeup => {
                     assert_eq!(target_cpu, target);
-                    counts[2] += 1;
+                    if index >= initial_records {
+                        counts[2] += 1;
+                    }
                 }
             }
         }

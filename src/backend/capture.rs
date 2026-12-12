@@ -15,12 +15,13 @@ use voir_wire::{GUARD_COUNT, STAT_COUNT, TASK_OFFSET_COUNT};
 use super::{capabilities, reader::Reader};
 use crate::{
     SessionConfig,
+    engine::identity::snapshot::Snapshot,
     error::{BackendError, BackendFailure, Operation},
     observation::{
         Record,
         health::{CpuHealth, Health},
     },
-    session::bootstrap::{self, Process, Snapshot},
+    session::bootstrap::{self, Process},
 };
 
 pub(super) const HOOKS: [(&str, &str); 6] = [

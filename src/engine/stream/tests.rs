@@ -372,16 +372,17 @@ fn restart_requires_an_ended_epoch_and_rejects_old_records_and_health() {
 #[test]
 fn seed_candidates_and_registry_failures_share_stream_invalidation() {
     let mut stream = stream(1);
-    let tid = 42.try_into().unwrap();
-    let sample = BirthSample::new(10, 10.try_into().unwrap(), std::time::Instant::now()).unwrap();
-    stream.seed(tid, sample).unwrap();
+    let snapshot = super::bootstrap::snapshot(&[(42, 10)], 0);
+    stream.bootstrap(&snapshot, 10.try_into().unwrap()).unwrap();
     assert!(matches!(
         stream.registry().entries().unwrap().next().unwrap().status,
         registry::Status::Candidate
     ));
     stream.observe(fork(7, 1, 10, 0)).unwrap();
+    stream.advance(11).unwrap();
+    stream.next().unwrap().unwrap();
     assert!(matches!(
-        stream.seed(44.try_into().unwrap(), sample),
+        stream.bootstrap(&snapshot, 10.try_into().unwrap()),
         Err(Error::Registry(registry::Error::SamplesAfterEvents))
     ));
     assert!(matches!(

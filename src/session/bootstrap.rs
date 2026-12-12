@@ -1,7 +1,6 @@
 use std::{
     fs::{self, File},
     io::{self, Read},
-    num::NonZeroU64,
     os::fd::{AsRawFd, RawFd},
     path::PathBuf,
     time::Instant,
@@ -9,6 +8,7 @@ use std::{
 
 use crate::{
     Target,
+    engine::identity::snapshot::{Snapshot, ThreadSnapshot},
     error::{BackendError, Operation, TargetFailure},
 };
 
@@ -146,31 +146,6 @@ pub(crate) struct Process {
     tick_ns: u64,
 }
 
-#[derive(Debug)]
-pub(crate) struct ThreadSnapshot {
-    pub(crate) tid: u32,
-    /// A coarse boot-time identity sample; it is not an exact kernel birth or scheduler state.
-    pub(crate) start_ticks: u64,
-    pub(crate) sampled_at: Instant,
-}
-
-impl ThreadSnapshot {
-    pub(crate) fn birth_sample(
-        &self,
-        tick_ns: NonZeroU64,
-    ) -> Result<crate::engine::identity::BirthSample, crate::engine::identity::Error> {
-        crate::engine::identity::BirthSample::new(self.start_ticks, tick_ns, self.sampled_at)
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct Snapshot {
-    pub(crate) started_at: Instant,
-    pub(crate) finished_at: Instant,
-    pub(crate) threads: Vec<ThreadSnapshot>,
-    pub(crate) vanished: u32,
-}
-
 impl Process {
     pub(crate) fn open(target: Target, tick_ns: u64) -> Result<Self, BackendError> {
         let pid = target.pid().unsigned_abs();
@@ -287,6 +262,7 @@ impl Process {
                 });
             }
             Ok(Snapshot {
+                process: self.pid,
                 started_at,
                 finished_at: Instant::now(),
                 threads,

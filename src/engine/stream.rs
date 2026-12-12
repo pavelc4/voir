@@ -13,8 +13,9 @@ use crate::observation::{Meta, Record, health::Health};
 use super::{
     history::{self, History},
     identity::{
-        BirthSample, TaskInterval,
+        TaskInterval,
         registry::{self, Registry},
+        snapshot::{Bootstrap, Snapshot, SnapshotError},
     },
     reorder::{self, Queue},
 };
@@ -74,6 +75,7 @@ pub(crate) enum Error {
     Registry(registry::Error),
     Reorder(reorder::Error),
     History(history::Error),
+    Bootstrap(SnapshotError),
     Pending {
         count: usize,
     },
@@ -247,6 +249,7 @@ pub(crate) struct Stream {
     queue: Queue,
     registry: Registry,
     history: History,
+    bootstrap: Option<Bootstrap>,
 }
 
 impl Stream {
@@ -266,6 +269,7 @@ impl Stream {
             queue: Queue::new(record_limit).map_err(Error::Reorder)?,
             registry: Registry::new(process, epoch, thread_limit).map_err(Error::Registry)?,
             history: History::new(interval_limit, retention_ns).map_err(Error::History)?,
+            bootstrap: None,
         })
     }
 
@@ -275,23 +279,79 @@ impl Stream {
             self.registry.invalidate();
             self.queue.reset();
             self.history.reset();
+            self.bootstrap = None;
         }
         result
     }
 
-    pub(crate) fn seed(&mut self, tid: NonZeroU32, sample: BirthSample) -> Result<(), Error> {
+    /// Queue ingress may precede bootstrap; reduction must wait until samples have been installed.
+    pub(crate) fn bootstrap(
+        &mut self,
+        snapshot: &Snapshot,
+        tick_ns: NonZeroU64,
+    ) -> Result<(), Error> {
         let result = self.continuity.open().and_then(|()| {
-            if self
-                .continuity
-                .last
-                .iter()
-                .any(|&(sequence, _)| sequence != 0)
-            {
-                return Err(Error::Registry(registry::Error::SamplesAfterEvents));
+            self.registry.can_seed().map_err(Error::Registry)?;
+            if self.bootstrap.is_some() {
+                return Err(Error::Bootstrap(SnapshotError::AlreadySeeded));
             }
-            self.registry.seed(tid, sample).map_err(Error::Registry)
+            if snapshot.process != self.process.get() {
+                return Err(Error::Bootstrap(SnapshotError::Process {
+                    expected: self.process.get(),
+                    actual: snapshot.process,
+                }));
+            }
+            if snapshot.started_at > snapshot.finished_at {
+                return Err(Error::Bootstrap(SnapshotError::TimeRange));
+            }
+            if !snapshot
+                .threads
+                .iter()
+                .any(|thread| thread.tid == snapshot.process)
+            {
+                return Err(Error::Bootstrap(SnapshotError::MissingLeader));
+            }
+            if snapshot
+                .threads
+                .len()
+                .saturating_add(snapshot.vanished as usize)
+                > self.thread_limit.get()
+            {
+                return Err(Error::Registry(registry::Error::Capacity {
+                    limit: self.thread_limit.get(),
+                }));
+            }
+            for thread in &snapshot.threads {
+                let tid = NonZeroU32::new(thread.tid)
+                    .filter(|tid| tid.get() <= i32::MAX.unsigned_abs())
+                    .ok_or(Error::Bootstrap(SnapshotError::Tid { actual: thread.tid }))?;
+                if !(snapshot.started_at..=snapshot.finished_at).contains(&thread.sampled_at) {
+                    return Err(Error::Bootstrap(SnapshotError::SampleTime {
+                        tid: thread.tid,
+                    }));
+                }
+                let sample = thread
+                    .birth_sample(tick_ns)
+                    .map_err(|source| Error::Registry(registry::Error::Thread { tid, source }))?;
+                self.registry.seed(tid, sample).map_err(Error::Registry)?;
+            }
+            Ok(())
         });
-        self.accept(result)
+        self.accept(result)?;
+        self.bootstrap = Some(Bootstrap {
+            started_at: snapshot.started_at,
+            finished_at: snapshot.finished_at,
+            sampled: snapshot.threads.len(),
+            vanished: snapshot.vanished,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn bootstrap_info(&self) -> Result<Option<Bootstrap>, Error> {
+        if self.continuity.phase == Phase::Invalidated {
+            return Err(Error::Invalidated);
+        }
+        Ok(self.bootstrap)
     }
 
     pub(crate) fn observe(&mut self, record: Record) -> Result<(), Error> {
@@ -371,6 +431,7 @@ impl Stream {
         self.registry = registry;
         self.queue.reset();
         self.history.reset();
+        self.bootstrap = None;
         self.continuity.last.fill((0, 0));
         self.continuity.epoch = epoch;
         self.continuity.phase = Phase::Open;
@@ -386,6 +447,12 @@ mod ordering;
 
 #[cfg(test)]
 mod retention;
+
+#[cfg(test)]
+mod bootstrap;
+
+#[cfg(all(test, voir_dhat, not(target_os = "android")))]
+mod bootstrap_memory;
 
 #[cfg(all(test, voir_dhat, not(target_os = "android")))]
 mod memory;

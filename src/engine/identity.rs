@@ -8,6 +8,7 @@ use crate::observation::{Event, Record, TaskIdentity};
 use super::scheduler::{self, Scheduler};
 
 pub(crate) mod registry;
+pub(crate) mod snapshot;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Key {

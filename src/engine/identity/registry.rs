@@ -86,14 +86,19 @@ impl Registry {
         }
     }
 
-    pub(crate) fn seed(&mut self, tid: NonZeroU32, sample: BirthSample) -> Result<(), Error> {
+    pub(crate) fn can_seed(&self) -> Result<(), Error> {
         if self.invalidated {
             return Err(Error::Invalidated);
         }
+        if self.last_ns.is_some() {
+            return Err(Error::SamplesAfterEvents);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn seed(&mut self, tid: NonZeroU32, sample: BirthSample) -> Result<(), Error> {
         let result = (|| {
-            if self.last_ns.is_some() {
-                return Err(Error::SamplesAfterEvents);
-            }
+            self.can_seed()?;
             let index = self
                 .index(tid)
                 .err()

@@ -6,6 +6,7 @@ use crate::observation::{Event, WakeKind};
 use std::{error::Error, os::fd::AsRawFd, thread, time::Duration};
 use voir_wire::STAT_COUNT;
 
+mod reconciliation;
 mod resources;
 
 fn config() -> Result<SessionConfig, Box<dyn Error>> {
@@ -131,6 +132,12 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
     continuity.finish(&health).unwrap();
     check_reordering(&records, &health);
     check_history(&records, &health);
+    reconciliation::check(
+        capture.bootstrap.as_ref().unwrap(),
+        &records,
+        &health,
+        capture.target.birth_window()?,
+    );
     assert_lifetime(&records, tid, ticks);
     for expected in [WakeKind::Wakeup, WakeKind::WakeupNew, WakeKind::Waking] {
         assert!(
@@ -812,6 +819,7 @@ fn bootstrap_keeps_preexisting_threads_and_events_during_concurrent_thread_churn
     let stats: Vec<_> = health.per_cpu.iter().map(|cpu| cpu.counters).collect();
     check_accounting(&records, &stats);
     assert_eq!(health.identity_errors, 0);
+    reconciliation::check(&snapshot, &records, &health, capture.target.birth_window()?);
     println!(
         "bootstrap: threads={}, vanished={}, records={}, range={:?}",
         snapshot.threads.len(),

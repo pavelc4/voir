@@ -14,19 +14,28 @@ and return typed errors with rejected values. Device page-size compatibility,
 resource allocation, and collector support are not checked by configuration.
 The defaults are initial settings, not measured capacities.
 
-The eBPF probe emits `sched_switch` records through a bounded ring buffer for
-native tests. A checked tracefs adapter validates field offsets, widths,
-signedness, and the reported-state encoding before capture is enabled with a
-nonzero session epoch. It currently accepts the verified marble format. Target
-filtering, wakeup/lifecycle capture, and the public Mio session remain pending.
+The eBPF probe emits switch, fork, and exit records through a bounded ring buffer
+for native tests. Raw tracepoints provide task pointers; the test loader checks
+their prototypes and consumed task fields against device BTF before enabling
+capture. Scheduler state reporting is restricted to the verified Linux 6.6
+adapter and marble tracefs format. Wakeup capture and the public Mio session
+remain pending.
 
 The internal `voir-wire` workspace crate defines version-one little-endian
 scheduler/lifecycle records. A private decoder validates their bytes before
 constructing observation values. Wire types and decoded records are not public
-`voir` APIs. The switch probe supplies source monotonic time, CPU, attempt
-sequence, and epoch; unavailable TGID/start metadata stays unknown. Per-CPU
-counters distinguish submitted records, reservation failures, field-read
-failures, and invalid fields. Sequences advance before field reads and delivery;
+`voir` APIs. Records preserve source monotonic time, CPU, attempt sequence, epoch,
+and task TID/TGID/boot-time birth metadata. Idle remains scoped to its source CPU.
+The filter selects one TGID and pins its leader's birth time at the first observed
+event, then rejects different process lifetimes. Thread churn needs no per-thread
+kernel map. Fork records can include a child process without following it as a
+target. This does not reconcile an initial `/proc` snapshot or validate process
+identity before that first event; bootstrap and target-loss reporting are pending.
+
+Per-CPU counters distinguish submitted records, reservation failures, field-read
+failures, and invalid fields. Sequences advance after target selection and before
+payload reads and delivery. Identity failures before selection, rejected system
+events, and anchor map insertion failures have separate health counters;
 at sequence exhaustion capture stops on that CPU without reusing a sequence.
 See the wire crate's rustdoc for field and clock semantics.
 
@@ -94,9 +103,11 @@ hardware/root, emulator targets, incomplete status, and suites with no executed
 tests fail. The runner is for libtest binaries; it does not run examples.
 Root execution does not establish BPF loading or attachment support.
 With the default feature, the native library suite loads the actual embedded
-probe, decodes actual switch records from a sleeping/resuming test thread,
-forces reservation failures with a small ring, and checks resumed delivery and
-per-CPU loss accounting. It also verifies the disabled epoch, detachment, Drop,
-and FD/mapping cleanup after successful and partial failed attachment.
+probe and validates switch/fork/exit identity across thread churn. It checks
+child-process exclusion, target death, mismatched birth metadata, a full anchor
+map, ring saturation/recovery, and per-CPU loss accounting. It also verifies
+disabled capture, detachment, Drop, and FD/mapping cleanup after successful and
+partial failed attachment. BTF parsing uses a dev-dependency; Aya loading and
+draining remain test infrastructure until the production backend is implemented.
 These tests require working BPF permissions and fail if loading or attachment
 fails. `--no-default-features` tests only the portable contracts.

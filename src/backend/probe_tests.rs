@@ -1,18 +1,23 @@
 use aya::{
     Ebpf, EbpfLoader,
-    maps::{Array, MapData, PerCpuArray, PerCpuValues, RingBuf},
-    programs::{TracePoint, trace_point::TracePointLinkId},
+    maps::{Array, HashMap, MapData, PerCpuArray, PerCpuValues, RingBuf},
+    programs::{RawTracePoint, raw_trace_point::RawTracePointLinkId},
 };
 use std::{collections::BTreeSet, error::Error, fs, thread, time::Duration};
 use voir_wire::{
-    STAT_ATTEMPTED, STAT_COUNT, STAT_INVALID_FIELDS, STAT_READ_FAILED, STAT_RESERVATION_FAILED,
-    STAT_SUBMITTED,
+    STAT_ATTEMPTED, STAT_COUNT, STAT_FILTERED, STAT_IDENTITY_FAILED, STAT_INVALID_FIELDS,
+    STAT_MAP_FAILED, STAT_READ_FAILED, STAT_RESERVATION_FAILED, STAT_SUBMITTED, TASK_OFFSET_COUNT,
 };
 
 use crate::observation::{Event, Record, TaskIdentity};
 
 const EPOCH: u64 = 0x1234_5678;
 type Stats = [u64; STAT_COUNT];
+const HOOKS: [(&str, &str); 3] = [
+    ("voir_sched_switch", "sched_switch"),
+    ("voir_sched_fork", "sched_process_fork"),
+    ("voir_sched_exit", "sched_process_exit"),
+];
 
 fn descriptors() -> Result<BTreeSet<String>, Box<dyn Error>> {
     Ok(fs::read_dir("/proc/self/fd")?
@@ -38,14 +43,25 @@ fn load_probe(ring_bytes: u32) -> Result<Ebpf, Box<dyn Error>> {
     super::layout::validate_switch_format(&fs::read_to_string(
         "/sys/kernel/tracing/events/sched/sched_switch/format",
     )?)?;
+    assert!(fs::read_to_string("/proc/sys/kernel/osrelease")?.starts_with("6.6."));
+    let offsets = super::task_layout::validate(&fs::read("/sys/kernel/btf/vmlinux")?)?;
     let mut bpf = EbpfLoader::new()
         .map_max_entries("EVENTS", ring_bytes)
         .load(super::PROBE_OBJECT)?;
-    let program: &mut TracePoint = bpf
-        .program_mut("voir_sched_switch")
-        .ok_or("missing probe")?
-        .try_into()?;
-    program.load()?;
+    Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
+        bpf.map_mut("TASK_OFFSETS").ok_or("missing task offsets")?,
+    )?
+    .set(0, &offsets, 0)?;
+    Array::<_, u32>::try_from(bpf.map_mut("TARGET_TGID").ok_or("missing target")?)?.set(
+        0,
+        &std::process::id(),
+        0,
+    )?;
+    for (name, _) in HOOKS {
+        let program: &mut RawTracePoint =
+            bpf.program_mut(name).ok_or("missing probe")?.try_into()?;
+        program.load()?;
+    }
     Ok(bpf)
 }
 
@@ -55,15 +71,35 @@ fn enable(bpf: &mut Ebpf) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn program(bpf: &mut Ebpf) -> Result<&mut TracePoint, Box<dyn Error>> {
+fn program(bpf: &mut Ebpf) -> Result<&mut RawTracePoint, Box<dyn Error>> {
     Ok(bpf
         .program_mut("voir_sched_switch")
         .ok_or("missing probe")?
         .try_into()?)
 }
 
-fn attach(bpf: &mut Ebpf) -> Result<TracePointLinkId, Box<dyn Error>> {
-    Ok(program(bpf)?.attach("sched", "sched_switch")?)
+fn attach(bpf: &mut Ebpf) -> Result<RawTracePointLinkId, Box<dyn Error>> {
+    Ok(program(bpf)?.attach("sched_switch")?)
+}
+
+fn attach_all(bpf: &mut Ebpf) -> Result<Vec<RawTracePointLinkId>, Box<dyn Error>> {
+    HOOKS
+        .into_iter()
+        .map(|(name, event)| {
+            let program: &mut RawTracePoint =
+                bpf.program_mut(name).ok_or("missing probe")?.try_into()?;
+            Ok(program.attach(event)?)
+        })
+        .collect()
+}
+
+fn detach_all(bpf: &mut Ebpf, links: Vec<RawTracePointLinkId>) -> Result<(), Box<dyn Error>> {
+    for ((name, _), link) in HOOKS.into_iter().zip(links) {
+        let program: &mut RawTracePoint =
+            bpf.program_mut(name).ok_or("missing probe")?.try_into()?;
+        program.detach(link)?;
+    }
+    Ok(())
 }
 
 fn counters(bpf: &Ebpf) -> Result<Vec<Stats>, Box<dyn Error>> {
@@ -105,10 +141,13 @@ fn check_accounting(records: &[Record], stats: &[Stats]) -> u64 {
         assert_ne!(record.meta.ktime_ns, 0);
         times[cpu] = record.meta.ktime_ns;
         submitted[cpu] += 1;
-        let Event::Switch { prev, next, .. } = record.event else {
-            panic!("unexpected scheduler event");
+        let tasks = match record.event {
+            Event::Switch { prev, next, .. } => vec![prev, next],
+            Event::Fork { parent, child } => vec![parent, child],
+            Event::Exit { task } => vec![task],
+            Event::Wake { .. } => panic!("unexpected wake event"),
         };
-        for task in [prev, next] {
+        for task in tasks {
             match task {
                 TaskIdentity::Idle { cpu: idle_cpu } => assert_eq!(idle_cpu, record.meta.cpu),
                 TaskIdentity::Thread {
@@ -116,8 +155,8 @@ fn check_accounting(records: &[Record], stats: &[Stats]) -> u64 {
                     start_boottime_ns,
                     ..
                 } => {
-                    assert_eq!(tgid, None);
-                    assert_eq!(start_boottime_ns, None);
+                    assert!(tgid.is_some());
+                    assert!(start_boottime_ns.is_some());
                 }
             }
         }
@@ -126,6 +165,8 @@ fn check_accounting(records: &[Record], stats: &[Stats]) -> u64 {
         assert_eq!(submitted[cpu], stats[STAT_SUBMITTED]);
         assert_eq!(stats[STAT_READ_FAILED], 0);
         assert_eq!(stats[STAT_INVALID_FIELDS], 0);
+        assert_eq!(stats[STAT_IDENTITY_FAILED], 0);
+        assert_eq!(stats[STAT_MAP_FAILED], 0);
         assert_eq!(
             stats[STAT_ATTEMPTED],
             stats[STAT_SUBMITTED] + stats[STAT_RESERVATION_FAILED]
@@ -226,9 +267,9 @@ fn an_unconfigured_probe_emits_nothing_and_a_later_epoch_enables_capture()
     let baseline = descriptors()?;
     let mut bpf = load_probe(4096)?;
     let mut ring = take_ring(&mut bpf)?;
-    let link = attach(&mut bpf)?;
-    thread::sleep(Duration::from_millis(20));
-    program(&mut bpf)?.detach(link)?;
+    let links = attach_all(&mut bpf)?;
+    thread::spawn(workload).join().unwrap();
+    detach_all(&mut bpf, links)?;
     assert!(
         counters(&bpf)?
             .iter()
@@ -236,9 +277,9 @@ fn an_unconfigured_probe_emits_nothing_and_a_later_epoch_enables_capture()
     );
     assert!(ring.next().is_none());
     enable(&mut bpf)?;
-    let link = attach(&mut bpf)?;
-    thread::sleep(Duration::from_millis(20));
-    program(&mut bpf)?.detach(link)?;
+    let links = attach_all(&mut bpf)?;
+    thread::spawn(workload).join().unwrap();
+    detach_all(&mut bpf, links)?;
     let records = drain(&mut ring, 8192)?;
     assert_ne!(records.len(), 0);
     check_accounting(&records, &counters(&bpf)?);
@@ -256,7 +297,7 @@ fn dropping_an_attached_probe_detaches_and_failed_attachment_releases_descriptor
     let mut bpf = load_probe(4096)?;
     let ring = take_ring(&mut bpf)?;
     enable(&mut bpf)?;
-    attach(&mut bpf)?;
+    attach_all(&mut bpf)?;
     let counter: PerCpuArray<_, Stats> =
         PerCpuArray::try_from(bpf.take_map("SCHED_STATS").ok_or("missing counters")?)?;
     drop(bpf);
@@ -271,12 +312,70 @@ fn dropping_an_attached_probe_detaches_and_failed_attachment_releases_descriptor
     let mut bpf = load_probe(4096)?;
     let ring = take_ring(&mut bpf)?;
     enable(&mut bpf)?;
-    attach(&mut bpf)?;
+    attach_all(&mut bpf)?;
+    assert!(program(&mut bpf)?.attach("voir_missing_event").is_err());
+    drop(ring);
+    drop(bpf);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn no_target_disables_every_hook_even_with_an_enabled_epoch() -> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut bpf = load_probe(4096)?;
+    let mut ring = take_ring(&mut bpf)?;
+    Array::<_, u32>::try_from(bpf.map_mut("TARGET_TGID").ok_or("missing target")?)?
+        .set(0, &0, 0)?;
+    enable(&mut bpf)?;
+    attach_all(&mut bpf)?;
+    thread::spawn(workload).join().unwrap();
     assert!(
-        program(&mut bpf)?
-            .attach("voir_missing_category", "voir_missing_event")
-            .is_err()
+        counters(&bpf)?
+            .iter()
+            .all(|stats| *stats == [0; STAT_COUNT])
     );
+    assert!(ring.next().is_none());
+    drop(ring);
+    drop(bpf);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn failed_kernel_identity_reads_are_visible_without_selecting_an_unverified_target()
+-> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut bpf = load_probe(4096)?;
+    let mut ring = take_ring(&mut bpf)?;
+    let mut offsets = Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
+        bpf.map_mut("TASK_OFFSETS").ok_or("missing offsets")?,
+    )?;
+    let mut invalid = offsets.get(&0, 0)?;
+    // Fault injection: a boot timestamp cannot be a valid kernel group-leader pointer.
+    invalid[voir_wire::TASK_GROUP_LEADER] = invalid[voir_wire::TASK_START];
+    offsets.set(0, &invalid, 0)?;
+    enable(&mut bpf)?;
+    let links = attach_all(&mut bpf)?;
+    thread::spawn(workload).join().unwrap();
+    detach_all(&mut bpf, links)?;
+    let stats = counters(&bpf)?;
+    assert!(stats.iter().any(|cpu| cpu[STAT_IDENTITY_FAILED] > 0));
+    assert!(stats.iter().all(|cpu| cpu[STAT_ATTEMPTED] == 0
+        && cpu[STAT_SUBMITTED] == 0
+        && cpu[STAT_MAP_FAILED] == 0));
+    assert!(ring.next().is_none());
+    assert!(
+        HashMap::<_, u32, u64>::try_from(bpf.map("TARGET_START").ok_or("missing anchor")?)?
+            .iter()
+            .next()
+            .is_none()
+    );
+    println!("identity helper failure: per_cpu={stats:?}");
     drop(ring);
     drop(bpf);
     assert_eq!(descriptors()?, baseline);
@@ -324,6 +423,227 @@ fn sequence_exhaustion_stops_capture_without_zero_or_repeated_sequences()
             u64::from(seen.contains(&u32::try_from(cpu)?))
         );
     }
+    drop(ring);
+    drop(bpf);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+fn workload() -> (u32, u64) {
+    let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
+    let tid = stat.split_whitespace().next().unwrap().parse().unwrap();
+    let (_, fields) = stat.rsplit_once(") ").unwrap();
+    let start_ticks = fields.split_whitespace().nth(19).unwrap().parse().unwrap();
+    thread::sleep(Duration::from_millis(2));
+    (tid, start_ticks)
+}
+
+fn task_tid(task: TaskIdentity) -> u32 {
+    match task {
+        TaskIdentity::Thread { tid, .. } => tid.get(),
+        TaskIdentity::Idle { .. } => 0,
+    }
+}
+
+fn is_target(task: TaskIdentity) -> bool {
+    matches!(task, TaskIdentity::Thread { tgid: Some(tgid), .. } if tgid.get() == std::process::id())
+}
+
+fn assert_lifetime(records: &[Record], tid: u32, start_ticks: u64) {
+    let child = records
+        .iter()
+        .find_map(|record| match record.event {
+            Event::Fork { parent, child } if task_tid(child) == tid => {
+                assert!(is_target(parent));
+                assert!(is_target(child));
+                Some(child)
+            }
+            _ => None,
+        })
+        .expect("missing thread birth");
+    let TaskIdentity::Thread {
+        start_boottime_ns: Some(start),
+        ..
+    } = child
+    else {
+        panic!("missing kernel lifetime metadata");
+    };
+    assert_eq!(start.get() / 10_000_000, start_ticks);
+    assert!(
+        records
+            .iter()
+            .any(|record| matches!(record.event, Event::Exit { task } if task == child))
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| matches!(record.event, Event::Switch { next, .. } if next == child))
+    );
+    for record in records {
+        if let Event::Switch { prev, next, .. } = record.event {
+            for task in [prev, next] {
+                if task_tid(task) == tid {
+                    assert_eq!(task, child);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn lifecycle_churn_preserves_identity_and_does_not_follow_child_processes()
+-> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut bpf = load_probe(2 * 1024 * 1024)?;
+    let mut ring = take_ring(&mut bpf)?;
+    enable(&mut bpf)?;
+    let links = attach_all(&mut bpf)?;
+    let mut workers = Vec::new();
+    for _ in 0..16 {
+        workers.push(thread::spawn(workload).join().unwrap());
+    }
+    let mut child = std::process::Command::new("/system/bin/sleep")
+        .arg("0.02")
+        .spawn()?;
+    let child_pid = child.id();
+    assert!(child.wait()?.success());
+    detach_all(&mut bpf, links)?;
+    let records = drain(&mut ring, 30_000)?;
+    assert!(ring.next().is_none());
+    let stats = counters(&bpf)?;
+    check_accounting(&records, &stats);
+    assert!(stats.iter().all(|cpu| cpu[STAT_RESERVATION_FAILED] == 0));
+    assert!(stats.iter().any(|cpu| cpu[STAT_FILTERED] > 0));
+    for (tid, ticks) in workers {
+        assert_lifetime(&records, tid, ticks);
+    }
+    assert!(records.iter().any(
+        |record| matches!(record.event, Event::Fork { parent, child }
+        if is_target(parent) && task_tid(child) == child_pid && !is_target(child))
+    ));
+    for record in &records {
+        match record.event {
+            Event::Switch { prev, next, .. } => {
+                assert!(is_target(prev) || is_target(next));
+            }
+            Event::Fork { parent, child } => assert!(is_target(parent) || is_target(child)),
+            Event::Exit { task } => assert!(is_target(task)),
+            Event::Wake { .. } => panic!("unexpected wake"),
+        }
+    }
+    let anchor =
+        HashMap::<_, u32, u64>::try_from(bpf.map("TARGET_START").ok_or("missing process anchor")?)?;
+    assert_eq!(anchor.iter().collect::<Result<Vec<_>, _>>()?.len(), 1);
+    println!(
+        "target lifecycle: decoded={}, per_cpu={stats:?}",
+        records.len()
+    );
+    drop(ring);
+    drop(bpf);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn a_different_process_birth_or_full_anchor_map_cannot_select_the_same_pid()
+-> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    for full in [false, true] {
+        let mut bpf = load_probe(4096)?;
+        let mut ring = take_ring(&mut bpf)?;
+        HashMap::<_, u32, u64>::try_from(
+            bpf.map_mut("TARGET_START")
+                .ok_or("missing process anchor")?,
+        )?
+        .insert(&u32::from(full), &u64::MAX, 0)?;
+        enable(&mut bpf)?;
+        let links = attach_all(&mut bpf)?;
+        thread::spawn(workload).join().unwrap();
+        detach_all(&mut bpf, links)?;
+        let stats = counters(&bpf)?;
+        assert!(ring.next().is_none());
+        assert!(stats.iter().all(|cpu| cpu[STAT_ATTEMPTED] == 0
+            && cpu[STAT_SUBMITTED] == 0
+            && cpu[STAT_IDENTITY_FAILED] == 0));
+        assert_eq!(stats.iter().any(|cpu| cpu[STAT_MAP_FAILED] > 0), full);
+        assert!(stats.iter().any(|cpu| cpu[STAT_FILTERED] > 0));
+        let anchor = HashMap::<_, u32, u64>::try_from(
+            bpf.map("TARGET_START").ok_or("missing process anchor")?,
+        )?;
+        assert_eq!(anchor.get(&u32::from(full), 0)?, u64::MAX);
+        assert_eq!(anchor.iter().collect::<Result<Vec<_>, _>>()?.len(), 1);
+        println!("rejected anchor (full={full}): per_cpu={stats:?}");
+        drop(ring);
+        drop(bpf);
+        assert_eq!(descriptors()?, baseline);
+        assert_eq!(ring_mappings()?, mappings);
+    }
+    Ok(())
+}
+
+#[test]
+fn lifecycle_loss_stays_visible_and_new_threads_resume_after_draining() -> Result<(), Box<dyn Error>>
+{
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut bpf = load_probe(4096)?;
+    let mut ring = take_ring(&mut bpf)?;
+    enable(&mut bpf)?;
+    let links = attach_all(&mut bpf)?;
+    for _ in 0..32 {
+        thread::spawn(workload).join().unwrap();
+    }
+    let full = counters(&bpf)?;
+    assert!(full.iter().any(|cpu| cpu[STAT_RESERVATION_FAILED] > 0));
+    let mut records = drain(&mut ring, 8192)?;
+    let (tid, ticks) = thread::spawn(workload).join().unwrap();
+    detach_all(&mut bpf, links)?;
+    records.extend(drain(&mut ring, 8192)?);
+    assert!(ring.next().is_none());
+    check_accounting(&records, &counters(&bpf)?);
+    assert_lifetime(&records, tid, ticks);
+    drop(ring);
+    drop(bpf);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn target_death_stops_delivery_while_other_processes_keep_running() -> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let mut bpf = load_probe(2 * 1024 * 1024)?;
+    let mut ring = take_ring(&mut bpf)?;
+    let mut child = std::process::Command::new("/system/bin/sleep")
+        .arg("0.2")
+        .spawn()?;
+    let pid = child.id();
+    Array::<_, u32>::try_from(bpf.map_mut("TARGET_TGID").ok_or("missing target")?)?
+        .set(0, &pid, 0)?;
+    enable(&mut bpf)?;
+    let links = attach_all(&mut bpf)?;
+    assert!(child.wait()?.success());
+    let dead = counters(&bpf)?;
+    thread::sleep(Duration::from_millis(20));
+    detach_all(&mut bpf, links)?;
+    let stats = counters(&bpf)?;
+    for (before, after) in dead.iter().zip(&stats) {
+        assert_eq!(before[STAT_ATTEMPTED], after[STAT_ATTEMPTED]);
+        assert_eq!(before[STAT_SUBMITTED], after[STAT_SUBMITTED]);
+    }
+    let records = drain(&mut ring, 30_000)?;
+    check_accounting(&records, &stats);
+    assert!(
+        records
+            .iter()
+            .any(|record| matches!(record.event, Event::Exit { task } if task_tid(task) == pid))
+    );
+    assert!(ring.next().is_none());
     drop(ring);
     drop(bpf);
     assert_eq!(descriptors()?, baseline);

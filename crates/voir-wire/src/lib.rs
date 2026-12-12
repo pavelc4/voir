@@ -43,7 +43,43 @@ pub const STAT_SUBMITTED: usize = 1;
 pub const STAT_RESERVATION_FAILED: usize = 2;
 pub const STAT_READ_FAILED: usize = 3;
 pub const STAT_INVALID_FIELDS: usize = 4;
-pub const STAT_COUNT: usize = 5;
+/// Health counters before target selection; these do not consume record sequences.
+pub const STAT_IDENTITY_FAILED: usize = 5;
+pub const STAT_MAP_FAILED: usize = 6;
+pub const STAT_FILTERED: usize = 7;
+pub const STAT_COUNT: usize = 8;
+
+/// Loader-validated `task_struct` offsets in the `TASK_OFFSETS` map.
+pub const TASK_PID: usize = 0;
+pub const TASK_TGID: usize = 1;
+pub const TASK_START: usize = 2;
+pub const TASK_GROUP_LEADER: usize = 3;
+pub const TASK_EXIT_STATE: usize = 4;
+pub const TASK_OFFSET_COUNT: usize = 5;
+
+/// Linux 6.6 scheduler reporting, gated by the verified adapter and raw prototype.
+#[must_use]
+pub fn reported_switch_state(preempt: u64, state: u32, exit_state: u32) -> Option<u64> {
+    if preempt > 1 {
+        return None;
+    }
+    if preempt == 1 {
+        return Some(SWITCH_PREEMPTED);
+    }
+    let mut reported = (state | exit_state) & 0x7f;
+    if state & 0x402 == 0x402 {
+        reported = 0x80;
+    }
+    if state & 0x1000 != 0 {
+        reported = 2;
+    }
+    for bit in [0x80, 0x40, 0x20, 0x10, 8, 4, 2, 1] {
+        if reported & bit != 0 {
+            return Some(u64::from(bit));
+        }
+    }
+    Some(0)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,5 +279,32 @@ mod tests {
         ] {
             assert!(SwitchRecord::from_tracepoint(header, prev, next, state).is_none());
         }
+    }
+
+    #[test]
+    fn raw_switch_states_match_the_linux_6_6_reporting_rules() {
+        for (state, exit, expected) in [
+            (0, 0, 0),
+            (1, 0, 1),
+            (2, 0, 2),
+            (3, 0, 2),
+            (0x104, 0, 4),
+            (0, 0x10, 0x10),
+            (1, 0x20, 0x20),
+            (0x40, 0, 0x40),
+            (0x80, 0, 0),
+            (0x402, 0, 0x80),
+            (0x2402, 0, 0x80),
+            (0x1000, 0, 2),
+            (0x1402, 0x20, 2),
+        ] {
+            assert_eq!(reported_switch_state(0, state, exit), Some(expected));
+            assert_eq!(
+                reported_switch_state(1, state, exit),
+                Some(SWITCH_PREEMPTED)
+            );
+        }
+        assert_eq!(reported_switch_state(2, 0, 0), None);
+        assert_eq!(reported_switch_state(u64::MAX, 0, 0), None);
     }
 }

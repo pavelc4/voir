@@ -10,23 +10,21 @@ use support::{BuildMode, nested_command, select_mode, validate_object};
 
 fn fixture(architecture: Architecture, endian: Endianness, code: &[u8], symbol: bool) -> Vec<u8> {
     let mut object = Object::new(BinaryFormat::Elf, architecture, endian);
-    let section = object.add_section(
-        Vec::new(),
-        b"tracepoint/sched/sched_switch".to_vec(),
-        SectionKind::Text,
-    );
-    object.append_section_data(section, code, 8);
-    if symbol {
-        object.add_symbol(Symbol {
-            name: b"voir_sched_switch".to_vec(),
-            value: 0,
-            size: code.len().try_into().unwrap(),
-            kind: SymbolKind::Text,
-            scope: SymbolScope::Linkage,
-            weak: false,
-            section: SymbolSection::Section(section),
-            flags: SymbolFlags::None,
-        });
+    for (name, program) in support::PROGRAMS {
+        let section = object.add_section(Vec::new(), name.as_bytes().to_vec(), SectionKind::Text);
+        object.append_section_data(section, code, 8);
+        if symbol {
+            object.add_symbol(Symbol {
+                name: program.as_bytes().to_vec(),
+                value: 0,
+                size: code.len().try_into().unwrap(),
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Linkage,
+                weak: false,
+                section: SymbolSection::Section(section),
+                flags: SymbolFlags::None,
+            });
+        }
     }
     object.write().unwrap()
 }
@@ -86,6 +84,25 @@ fn wrong_machine_endian_kind_or_missing_program_is_rejected() {
     let mut executable = fixture(Architecture::Bpf, Endianness::Little, CODE, true);
     executable[16..18].copy_from_slice(&2_u16.to_le_bytes());
     assert!(validate_object(&executable).is_err());
+}
+
+#[test]
+fn a_bundle_missing_any_required_lifecycle_hook_is_rejected() {
+    let bytes = fixture(Architecture::Bpf, Endianness::Little, CODE, true);
+    for name in [
+        "raw_tp/sched_process_fork",
+        "raw_tp/sched_process_exit",
+        "voir_sched_fork",
+        "voir_sched_exit",
+    ] {
+        let mut incomplete = bytes.clone();
+        let start = incomplete
+            .windows(name.len())
+            .position(|part| part == name.as_bytes())
+            .unwrap();
+        incomplete[start] = b'X';
+        assert!(validate_object(&incomplete).is_err());
+    }
 }
 
 #[test]

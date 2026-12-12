@@ -1,6 +1,9 @@
 pub(crate) mod decoder;
 mod layout;
 
+#[cfg(test)]
+mod task_layout;
+
 #[cfg(all(
     feature = "ebpf",
     target_os = "android",

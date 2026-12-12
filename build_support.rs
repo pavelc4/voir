@@ -7,6 +7,11 @@ use std::{env, error::Error, fs, io, path::Path, process::Command};
 pub const BPF_TOOLCHAIN: &str = "nightly-2026-11-16";
 const LINKER_VERSION: &str = "bpf-linker 0.13.0";
 const OBJECT_NAME: &str = "voir-ebpf.bpf.o";
+pub const PROGRAMS: [(&str, &str); 3] = [
+    ("raw_tp/sched_switch", "voir_sched_switch"),
+    ("raw_tp/sched_process_fork", "voir_sched_fork"),
+    ("raw_tp/sched_process_exit", "voir_sched_exit"),
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuildMode {
@@ -101,27 +106,31 @@ pub fn validate_object(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
         section.name()?;
         section.data()?;
     }
-    let section = file
-        .section_by_name("tracepoint/sched/sched_switch")
-        .ok_or("missing sched_switch tracepoint section")?;
-    let code = section.data()?;
-    if section.kind() != SectionKind::Text || code.is_empty() || !code.len().is_multiple_of(8) {
-        return Err("sched_switch section contains no complete BPF instructions".into());
-    }
-    let symbol = file
-        .symbols()
-        .find(|symbol| symbol.name() == Ok("voir_sched_switch"))
-        .ok_or("missing voir_sched_switch program")?;
-    if symbol.kind() != SymbolKind::Text
-        || symbol.section_index() != Some(section.index())
-        || symbol.size() == 0
-        || !symbol.size().is_multiple_of(8)
-        || symbol
-            .address()
-            .checked_add(symbol.size())
-            .is_none_or(|end| end > section.size())
-    {
-        return Err("voir_sched_switch does not reference complete program instructions".into());
+    for (section_name, program) in PROGRAMS {
+        let section = file
+            .section_by_name(section_name)
+            .ok_or_else(|| format!("missing {section_name} section"))?;
+        let code = section.data()?;
+        if section.kind() != SectionKind::Text || code.is_empty() || !code.len().is_multiple_of(8) {
+            return Err(format!("{section_name} contains no complete BPF instructions").into());
+        }
+        let symbol = file
+            .symbols()
+            .find(|symbol| symbol.name() == Ok(program))
+            .ok_or_else(|| format!("missing {program} program"))?;
+        if symbol.kind() != SymbolKind::Text
+            || symbol.section_index() != Some(section.index())
+            || symbol.size() == 0
+            || !symbol.size().is_multiple_of(8)
+            || symbol
+                .address()
+                .checked_add(symbol.size())
+                .is_none_or(|end| end > section.size())
+        {
+            return Err(
+                format!("{program} does not reference complete program instructions").into(),
+            );
+        }
     }
     Ok(())
 }

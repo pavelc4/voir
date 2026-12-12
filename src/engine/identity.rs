@@ -7,6 +7,8 @@ use crate::observation::{Event, Record, TaskIdentity};
 
 use super::scheduler::{self, Scheduler};
 
+pub(crate) mod registry;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Key {
     pub(crate) epoch: NonZeroU64,
@@ -240,11 +242,15 @@ impl Thread {
             self.apply(record)
         };
         if result.is_err() {
-            self.active = None;
-            self.invalidated = true;
+            self.invalidate();
         }
         self.last_ns = Some(record.meta.ktime_ns);
         result
+    }
+
+    fn invalidate(&mut self) {
+        self.active = None;
+        self.invalidated = true;
     }
 
     pub(crate) fn open_interval(&self, end_ns: u64) -> Result<Option<TaskInterval>, Error> {

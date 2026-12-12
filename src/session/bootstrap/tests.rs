@@ -347,3 +347,87 @@ fn bootstrap_sample_enters_the_portable_identity_owner_without_inventing_state()
     assert_eq!(interval.interval.state, State::Unknown);
     assert!(interval.interval.provisional);
 }
+
+#[test]
+fn bootstrap_threads_seed_the_bounded_registry_as_candidates_before_event_admission() {
+    use crate::{
+        engine::{
+            identity::registry::{Registry, Status},
+            scheduler::State,
+        },
+        observation::{Event, Meta, Record, TaskIdentity, WakeKind},
+    };
+
+    let fixture = Fixture::new();
+    let snapshot = fixture.process().unwrap().snapshot(2).unwrap();
+    let mut registry = Registry::new(
+        42.try_into().unwrap(),
+        7.try_into().unwrap(),
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    for sample in &snapshot.threads {
+        registry
+            .seed(
+                sample.tid.try_into().unwrap(),
+                sample.birth_sample(10_000_000.try_into().unwrap()).unwrap(),
+            )
+            .unwrap();
+    }
+    assert_eq!(registry.entries().unwrap().len(), snapshot.threads.len());
+    for entry in registry.entries().unwrap() {
+        assert_eq!(entry.status, Status::Candidate);
+        let sample = snapshot
+            .threads
+            .iter()
+            .find(|sample| sample.tid == entry.tid.get())
+            .unwrap();
+        assert_eq!(entry.sample.unwrap().sampled_at, sample.sampled_at);
+        assert!(
+            registry
+                .open_interval(entry.tid, u64::MAX)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let sample = &snapshot.threads[0];
+    registry
+        .observe(Record {
+            meta: Meta {
+                ktime_ns: 10,
+                sequence: 1.try_into().unwrap(),
+                session_epoch: 7.try_into().unwrap(),
+                cpu: 0,
+            },
+            event: Event::Wake {
+                task: TaskIdentity::Thread {
+                    tid: sample.tid.try_into().unwrap(),
+                    tgid: Some(42.try_into().unwrap()),
+                    start_boottime_ns: Some(
+                        (sample.start_ticks * 10_000_000 + 1).try_into().unwrap(),
+                    ),
+                },
+                target_cpu: 1,
+                kind: WakeKind::Waking,
+            },
+        })
+        .unwrap();
+    for entry in registry.entries().unwrap() {
+        if entry.tid.get() == sample.tid {
+            assert!(matches!(
+                entry.status,
+                Status::Active {
+                    sample_match: Some(true),
+                    ..
+                }
+            ));
+            let interval = registry.open_interval(entry.tid, 20).unwrap().unwrap();
+            assert_eq!(interval.interval.start_ns, 10);
+            assert_eq!(interval.interval.state, State::Unknown);
+            assert!(interval.interval.provisional);
+        } else {
+            assert_eq!(entry.status, Status::Candidate);
+            assert!(registry.open_interval(entry.tid, 20).unwrap().is_none());
+        }
+    }
+}

@@ -98,10 +98,26 @@ tick range does not prove that the proc read saw this lifetime. Exit releases th
 reducer and keeps the last exact identity; a later fork with a newer birth creates
 a fresh incarnation in Unknown state. Final records from an exited lifetime do
 not reopen it. Missing fork/exit, changed or incomplete identity, backwards
-records, and scheduler contradictions invalidate the slot. Its caller must keep
-the slot after exit to preserve generation numbering. The slot stores no history
-or heap data. A bounded multi-thread registry, complete snapshot reconciliation,
-ordering/loss recovery, and retained history remain pending before live use.
+records, and scheduler contradictions invalidate the slot. The private registry
+owns one slot per TID for the whole epoch, including after exit. Its limit counts
+all distinct TIDs seen during that epoch; it never evicts a slot to make room.
+The registry reserves its slot storage with a fallible allocation at creation.
+Bootstrap samples are seeded before event processing and remain candidates
+without keys or scheduler intervals until exact admission. Entries distinguish
+candidates, active lifetimes with sample compatibility, and exited slots.
+
+Both target participants in a switch or fork use the same identity/scheduler
+path. Foreign processes and idle tasks do not gain slots; incomplete membership
+metadata fails rather than guessing. Every slot sees each record, preserving
+the scheduler's check for missing switch-outs on its CPU. A record returns up
+to two closed intervals in participant order after all slots accept it. Capacity,
+identity, ordering, or scheduler errors invalidate the whole registry and clear
+active reducers, returning no partial result. Queries then fail explicitly.
+The registry retains its generation counters and allocation until drop. It
+stores no interval history and requires ordered, loss-free input. Full snapshot
+reconciliation, ordering/loss recovery, retained history, and live Session
+integration remain pending. Registry work per record scales with its slot count;
+sustained throughput and Android memory overhead have not been measured.
 
 Per-CPU counters distinguish submitted records, reservation failures, field-read
 failures, and invalid fields. Sequences advance after target selection and before
@@ -162,16 +178,19 @@ RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offlin
 RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offline backend::reader::memory:: -- --test-threads=1
 RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offline engine::scheduler::memory:: -- --test-threads=1
 RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offline engine::identity::memory:: -- --test-threads=1
+RUSTFLAGS="--cfg voir_dhat" cargo test -p voir --lib --release --locked --offline engine::identity::registry::memory:: -- --test-threads=1
 ```
 
 The decoder tests include exhaustive single-byte mutations and deterministic
 random input. These bounded smoke tests do not claim coverage-guided fuzzing.
 DHAT checks allocation in the decoder, valid stream reader, scheduler reducer,
-and TID slot, plus retention after repeated reader errors and lifetime cleanup.
+TID slot, and registry, plus retention after reader errors and lifetime cleanup.
 The identity check processes repeated fork/wakeup/switch/exit and final-switch
 records on the same slot. The reducers emit intervals without retaining history.
-These checks do not measure multi-thread storage, loader setup, kernel maps,
-ring mappings, or device RSS. Run the instrumented suites separately.
+The registry check measures its reserved storage, churn within that capacity,
+capacity rejection, and release on drop. These checks do not measure history,
+reorder storage, loader setup, kernel maps, ring mappings, or device RSS. Run
+the instrumented suites separately.
 
 Native tests require a physical Android arm64 device, adb, Python 3, an installed
 Rust `aarch64-linux-android` target, and an Android NDK. Select the NDK path for

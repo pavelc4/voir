@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Run Rust libtest binaries on a selected physical Android device as root."""
 
 import json

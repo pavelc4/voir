@@ -8,13 +8,20 @@ publish = false
 
 [workspace]
 resolver = "3"
+members = ["crates/voir-wire"]
+default-members = [".", "crates/voir-wire"]
 
 [dependencies]
+voir-wire = { version = "0.1.0", path = "crates/voir-wire" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(voir_dhat)'] }
 
 [lints.clippy]
 all = "warn"
 pedantic = "warn"
+
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+dhat = "0.3.3"

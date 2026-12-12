@@ -1,0 +1,193 @@
+//! Internal version-one scheduler transport. This is not Voir's public API.
+//!
+//! Scalars are little-endian. These `repr(C)` types contain only integers and
+//! explicit reserved storage, with no implicit padding on supported little-endian 64-bit
+//! targets. Producers must initialize every field; consumers validate bytes
+//! before constructing domain values. `flags` and reserved fields are zero in v1.
+//!
+//! `ktime_ns` uses kernel monotonic time (excluding suspend). Task start times
+//! use boot time (including suspend) and serve only as identity metadata; never
+//! subtract them from event timestamps. Missing TGID/start metadata is encoded
+//! as zero and must remain unverified. Idle TID zero is meaningful only per CPU.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub const VERSION: u16 = 1;
+pub const HEADER_SIZE: u16 = 40;
+pub const SWITCH_SIZE: u16 = 80;
+pub const WAKE_SIZE: u16 = 64;
+pub const FORK_SIZE: u16 = 72;
+pub const EXIT_SIZE: u16 = 56;
+
+pub const KIND_SWITCH: u16 = 1;
+pub const KIND_WAKEUP: u16 = 2;
+pub const KIND_WAKEUP_NEW: u16 = 3;
+pub const KIND_WAKING: u16 = 4;
+pub const KIND_FORK: u16 = 5;
+pub const KIND_EXIT: u16 = 6;
+
+/// Canonical reported scheduler state bits accepted by version one.
+pub const SWITCH_STATE_MASK: u64 = 0x1ff;
+/// The preemption marker, exclusive of all other reported state bits.
+pub const SWITCH_PREEMPTED: u64 = 0x100;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Header {
+    pub version: u16,
+    pub size: u16,
+    pub kind: u16,
+    pub flags: u16,
+    pub ktime_ns: u64,
+    /// Per-source-CPU attempt sequence, starting at one before delivery.
+    pub sequence: u64,
+    /// Nonzero identifier chosen for one observation session.
+    pub session_epoch: u64,
+    pub cpu: u32,
+    pub reserved: u32,
+}
+
+impl Header {
+    #[must_use]
+    pub const fn new(
+        kind: u16,
+        size: u16,
+        ktime_ns: u64,
+        sequence: u64,
+        session_epoch: u64,
+        cpu: u32,
+    ) -> Self {
+        Self {
+            version: VERSION,
+            size,
+            kind,
+            flags: 0,
+            ktime_ns,
+            sequence,
+            session_epoch,
+            cpu,
+            reserved: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Task {
+    pub tid: u32,
+    pub tgid: u32,
+    pub start_boottime_ns: u64,
+}
+
+impl Task {
+    /// Records a TID without inventing process or lifetime metadata.
+    #[must_use]
+    pub const fn unverified(tid: u32) -> Self {
+        Self {
+            tid,
+            tgid: 0,
+            start_boottime_ns: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SwitchRecord {
+    pub header: Header,
+    pub prev: Task,
+    pub next: Task,
+    pub prev_state: u64,
+}
+
+/// Payload shared by wakeup, wakeup-new, and waking; kind preserves semantics.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WakeRecord {
+    pub header: Header,
+    pub task: Task,
+    /// Destination CPU, independent of the header's probe/source CPU.
+    pub target_cpu: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForkRecord {
+    pub header: Header,
+    pub parent: Task,
+    pub child: Task,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExitRecord {
+    pub header: Header,
+    pub task: Task,
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::{align_of, offset_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn header_offsets_preserve_the_version_one_abi() {
+        assert_eq!(size_of::<Header>(), 40);
+        assert_eq!(align_of::<Header>(), 8);
+        assert_eq!(offset_of!(Header, version), 0);
+        assert_eq!(offset_of!(Header, size), 2);
+        assert_eq!(offset_of!(Header, kind), 4);
+        assert_eq!(offset_of!(Header, flags), 6);
+        assert_eq!(offset_of!(Header, ktime_ns), 8);
+        assert_eq!(offset_of!(Header, sequence), 16);
+        assert_eq!(offset_of!(Header, session_epoch), 24);
+        assert_eq!(offset_of!(Header, cpu), 32);
+        assert_eq!(offset_of!(Header, reserved), 36);
+    }
+
+    #[test]
+    fn task_offsets_keep_start_time_in_its_declared_clock_domain() {
+        assert_eq!(size_of::<Task>(), 16);
+        assert_eq!(align_of::<Task>(), 8);
+        assert_eq!(offset_of!(Task, tid), 0);
+        assert_eq!(offset_of!(Task, tgid), 4);
+        assert_eq!(offset_of!(Task, start_boottime_ns), 8);
+        assert_eq!(Task::unverified(42).tid, 42);
+        assert_eq!(Task::unverified(42).tgid, 0);
+        assert_eq!(Task::unverified(42).start_boottime_ns, 0);
+    }
+
+    #[test]
+    fn records_have_no_implicit_padding_between_fields() {
+        assert_eq!(size_of::<SwitchRecord>(), 80);
+        assert_eq!(offset_of!(SwitchRecord, prev), 40);
+        assert_eq!(offset_of!(SwitchRecord, next), 56);
+        assert_eq!(offset_of!(SwitchRecord, prev_state), 72);
+        assert_eq!(size_of::<WakeRecord>(), 64);
+        assert_eq!(offset_of!(WakeRecord, task), 40);
+        assert_eq!(offset_of!(WakeRecord, target_cpu), 56);
+        assert_eq!(offset_of!(WakeRecord, reserved), 60);
+        assert_eq!(size_of::<ForkRecord>(), 72);
+        assert_eq!(offset_of!(ForkRecord, parent), 40);
+        assert_eq!(offset_of!(ForkRecord, child), 56);
+        assert_eq!(size_of::<ExitRecord>(), 56);
+        assert_eq!(offset_of!(ExitRecord, task), 40);
+    }
+
+    #[test]
+    fn header_constructor_initializes_flags_and_reserved_storage() {
+        let header = Header::new(KIND_SWITCH, SWITCH_SIZE, 7, 11, 13, 3);
+        assert_eq!(header.version, VERSION);
+        assert_eq!(header.size, SWITCH_SIZE);
+        assert_eq!(header.kind, KIND_SWITCH);
+        assert_eq!(header.flags, 0);
+        assert_eq!(header.reserved, 0);
+        assert_eq!(header.ktime_ns, 7);
+        assert_eq!(header.sequence, 11);
+        assert_eq!(header.session_epoch, 13);
+        assert_eq!(header.cpu, 3);
+    }
+}

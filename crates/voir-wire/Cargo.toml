@@ -1,0 +1,13 @@
+[package]
+name = "voir-wire"
+version = "0.1.0"
+edition = "2024"
+description = "Internal scheduler record layouts shared by Voir and its eBPF programs"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

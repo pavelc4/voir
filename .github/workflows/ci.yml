@@ -14,7 +14,13 @@ jobs:
         with:
           toolchain: 1.100.0
           components: rustfmt, clippy
+      - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --offline
       - run: cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
       - run: python3 .cargo/test-adb-runner.py
+      - name: Decoder heap check
+        env:
+          RUSTFLAGS: --cfg voir_dhat
+        run: |
+          cargo test -p voir --lib --release --locked --offline backend::decoder::memory:: -- --test-threads=1

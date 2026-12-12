@@ -4,6 +4,11 @@
 //! Native tests exercise the internal Android capture backend; a public session remains pending.
 
 mod collectors;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "The portable reducer precedes the session owner")
+)]
+mod engine;
 mod error;
 mod session;
 
@@ -21,7 +26,7 @@ mod backend;
     not(test),
     expect(
         dead_code,
-        reason = "Internal capture records precede the scheduler engine and public Session"
+        reason = "Internal capture records precede the public Session"
     )
 )]
 mod observation;

@@ -91,6 +91,17 @@ impl Reactor {
         })?;
         Ok(&self.events)
     }
+
+    pub(crate) fn poll_token_until(
+        &mut self,
+        deadline: Option<Instant>,
+        token: Token,
+    ) -> io::Result<bool> {
+        Ok(self
+            .poll_until(deadline)?
+            .iter()
+            .any(|event| event.token() == token))
+    }
 }
 
 #[cfg(all(
@@ -155,10 +166,8 @@ impl CapturePump {
         if !self.pending && self.state == PumpState::Active {
             let ready = self
                 .reactor
-                .poll_until(deadline)
-                .map_err(|error| BackendError::new(Operation::PollRing, error))?
-                .iter()
-                .any(|event| event.token() == CAPTURE_TOKEN);
+                .poll_token_until(deadline, CAPTURE_TOKEN)
+                .map_err(|error| BackendError::new(Operation::PollRing, error))?;
             if !ready {
                 return Ok(Drain::default());
             }
@@ -166,14 +175,6 @@ impl CapturePump {
         let report = self.capture.drain(budget, consume);
         self.pending = report.budget_exhausted;
         Ok(report)
-    }
-
-    pub(crate) fn try_drain(
-        &mut self,
-        budget: NonZeroUsize,
-        consume: impl FnMut(Result<Record, BackendError>),
-    ) -> Result<Drain, BackendError> {
-        self.poll_until(Some(Instant::now()), budget, consume)
     }
 
     pub(crate) fn take_bootstrap(
@@ -307,6 +308,20 @@ mod tests {
                 .poll_until(Some(Instant::now() + Duration::from_millis(20)))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn unmatched_readiness_does_not_report_the_capture_token() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let mut reactor = Reactor::new(1.try_into().unwrap()).unwrap();
+        reactor.register(reader.as_fd(), Token(7)).unwrap();
+        writer.write_all(b"ready").unwrap();
+
+        assert!(
+            !reactor
+                .poll_token_until(Some(Instant::now() + Duration::from_secs(1)), Token(0))
+                .unwrap()
         );
     }
 

@@ -4,6 +4,7 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 use super::{SessionConfig, runtime};
@@ -29,6 +30,7 @@ impl SessionError {
             runtime::Error::Stream(_)
             | runtime::Error::OutputCapacity { .. }
             | runtime::Error::OutputAllocation(_)
+            | runtime::Error::InvalidTimeout
             | runtime::Error::InvalidConfig(_)
             | runtime::Error::NoCpuCounters
             | runtime::Error::SessionEpochExhausted => None,
@@ -48,7 +50,7 @@ impl Error for SessionError {
     }
 }
 
-/// Results produced by one bounded call to [`Session::try_drain`].
+/// Results produced by one bounded call to [`Session::try_drain`] or [`Session::poll`].
 #[derive(Debug)]
 pub struct SessionTurn {
     records_consumed: usize,
@@ -136,6 +138,38 @@ impl Session {
         let turn = self
             .core
             .try_drain(before_ns, budget)
+            .map_err(SessionError)?;
+        Ok(SessionTurn {
+            records_consumed: turn.capture.consumed,
+            records_delivered: turn.capture.delivered,
+            intervals: turn.intervals,
+            capture_budget_exhausted: turn.capture.budget_exhausted,
+            stream_pending: turn.stream_pending,
+            finalized: turn.finalized,
+        })
+    }
+
+    /// Waits up to `timeout` for capture readiness, then processes bounded work.
+    ///
+    /// The timeout controls only userspace waiting. `before_ns` remains the
+    /// caller's exclusive kernel-monotonic watermark and is never inferred from
+    /// userspace time. Capture-budget exhaustion or pending stream output causes
+    /// an immediate turn; continue without waiting while either is reported.
+    /// OS scheduling and timer granularity may delay return past the timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SessionError`] if the timeout is outside the platform time
+    /// range or capture, ordering, reconstruction, or output allocation fails.
+    pub fn poll(
+        &mut self,
+        timeout: Duration,
+        before_ns: u64,
+        budget: NonZeroUsize,
+    ) -> Result<SessionTurn, SessionError> {
+        let turn = self
+            .core
+            .poll(timeout, before_ns, budget)
             .map_err(SessionError)?;
         Ok(SessionTurn {
             records_consumed: turn.capture.consumed,

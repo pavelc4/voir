@@ -3,6 +3,7 @@ use std::{
     fmt,
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     ops::Range,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -22,6 +23,7 @@ pub(crate) enum Error {
     Stream(stream::Error),
     OutputCapacity { budget: usize },
     OutputAllocation(TryReserveError),
+    InvalidTimeout,
     InvalidConfig(&'static str),
     NoCpuCounters,
     SessionEpochExhausted,
@@ -53,6 +55,9 @@ impl fmt::Display for Error {
             Self::OutputAllocation(error) => {
                 write!(formatter, "session output allocation: {error}")
             }
+            Self::InvalidTimeout => {
+                formatter.write_str("session poll timeout exceeds the platform time range")
+            }
             Self::InvalidConfig(field) => write!(formatter, "invalid session {field}"),
             Self::NoCpuCounters => formatter.write_str("capture reports no CPU counters"),
             Self::SessionEpochExhausted => formatter.write_str("session epoch space exhausted"),
@@ -67,6 +72,7 @@ impl std::error::Error for Error {
             Self::Stream(_)
             | Self::OutputCapacity { .. }
             | Self::OutputAllocation(_)
+            | Self::InvalidTimeout
             | Self::InvalidConfig(_)
             | Self::NoCpuCounters
             | Self::SessionEpochExhausted => None,
@@ -137,6 +143,32 @@ impl SessionCore {
         before_ns: u64,
         budget: NonZeroUsize,
     ) -> Result<Turn, Error> {
+        self.drain_until(Instant::now(), before_ns, budget)
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        timeout: Duration,
+        before_ns: u64,
+        budget: NonZeroUsize,
+    ) -> Result<Turn, Error> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(Error::InvalidTimeout)?;
+        let deadline = if self.stream.has_ready() {
+            Instant::now()
+        } else {
+            deadline
+        };
+        self.drain_until(deadline, before_ns, budget)
+    }
+
+    fn drain_until(
+        &mut self,
+        deadline: Instant,
+        before_ns: u64,
+        budget: NonZeroUsize,
+    ) -> Result<Turn, Error> {
         let output_limit = budget.get().checked_mul(2).ok_or(Error::OutputCapacity {
             budget: budget.get(),
         })?;
@@ -148,17 +180,19 @@ impl SessionCore {
         let stream = &mut self.stream;
         let mut capture_error = None;
         let mut stream_error = None;
-        let capture = match self.pump.try_drain(budget, |record| match record {
-            Ok(record) if stream_error.is_none() => {
-                if let Err(error) = stream.observe(record) {
-                    stream_error = Some(error);
+        let capture = match self
+            .pump
+            .poll_until(Some(deadline), budget, |record| match record {
+                Ok(record) if stream_error.is_none() => {
+                    if let Err(error) = stream.observe(record) {
+                        stream_error = Some(error);
+                    }
                 }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                capture_error.get_or_insert(error);
-            }
-        }) {
+                Ok(_) => {}
+                Err(error) => {
+                    capture_error.get_or_insert(error);
+                }
+            }) {
             Ok(capture) => capture,
             Err(error) => {
                 stream.invalidate();

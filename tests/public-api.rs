@@ -136,19 +136,36 @@ fn consumer_can_open_stop_drain_query_and_close_a_session() -> Result<(), Box<dy
         .with_max_pending_records(256)?
         .with_max_retained_intervals(512)?;
     let mut session = Session::open(config)?;
+    let budget = NonZeroUsize::new(1).unwrap();
+    assert!(
+        session
+            .poll(Duration::MAX, 0, budget)
+            .unwrap_err()
+            .operation()
+            .is_none()
+    );
 
     for _ in 0..8 {
         std::thread::spawn(|| std::thread::sleep(Duration::from_millis(2)))
             .join()
             .unwrap();
     }
+
+    let first = session.poll(Duration::from_secs(2), 0, budget)?;
+    assert_eq!(first.records_consumed(), budget.get());
+    assert!(first.capture_budget_exhausted());
+
+    let started = std::time::Instant::now();
+    let pending = session.poll(Duration::from_secs(2), 0, budget)?;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(pending.records_consumed() <= budget.get());
+
     session.stop()?;
 
-    let budget = NonZeroUsize::new(1).unwrap();
     let mut intervals = Vec::new();
     let mut finalized = false;
     for _ in 0..16_384 {
-        let turn = session.try_drain(0, budget)?;
+        let turn = session.poll(Duration::from_secs(2), 0, budget)?;
         assert!(turn.records_consumed() <= budget.get());
         assert!(turn.records_delivered() <= turn.records_consumed());
         intervals.extend_from_slice(turn.intervals());

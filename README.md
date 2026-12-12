@@ -14,12 +14,18 @@ and return typed errors with rejected values. Device page-size compatibility,
 resource allocation, and collector support are not checked by configuration.
 The defaults are initial settings, not measured capacities.
 
-The eBPF probe emits switch, fork, and exit records through a bounded ring buffer
-for native tests. Raw tracepoints provide task pointers; the test loader checks
-their prototypes and consumed task fields against device BTF before enabling
-capture. Scheduler state reporting is restricted to the verified Linux 6.6
-adapter and marble tracefs format. Wakeup capture and the public Mio session
-remain pending.
+The eBPF probe emits switch, wakeup, wakeup-new, waking, fork, and exit records
+through a bounded ring buffer for native tests. Raw tracepoints provide task
+pointers; the test loader checks all six prototypes and consumed task fields
+against device BTF before enabling capture. Scheduler state reporting and the
+arm64 `task_cpu` field are restricted to the verified Linux 6.6 adapter. The
+public Mio session remains pending.
+
+Wake records preserve their hook kind and `task_cpu` independently of the source
+CPU. Waking happens before CPU selection, so its reported CPU can change before
+wakeup; wakeup-new records the initial placement of a new task. Wakeup may run
+outside the context that initiated the wake. These records carry no waker
+identity or IRQ/softirq context and do not establish a relationship to a waker.
 
 The internal `voir-wire` workspace crate defines version-one little-endian
 scheduler/lifecycle records. A private decoder validates their bytes before
@@ -37,6 +43,10 @@ failures, and invalid fields. Sequences advance after target selection and befor
 payload reads and delivery. Identity failures before selection, rejected system
 events, and anchor map insertion failures have separate health counters;
 at sequence exhaustion capture stops on that CPU without reusing a sequence.
+An interrupting raw hook cannot borrow another hook's active per-CPU counters:
+a guard rejects it and counts the rejection separately by hook kind, before
+target selection. These health counters cover rejected cross-hook reentry;
+kernel suppression of same-program recursion is not yet read by the loader.
 See the wire crate's rustdoc for field and clock semantics.
 
 The default `ebpf` feature prepares an object only for little-endian Android
@@ -103,11 +113,15 @@ hardware/root, emulator targets, incomplete status, and suites with no executed
 tests fail. The runner is for libtest binaries; it does not run examples.
 Root execution does not establish BPF loading or attachment support.
 With the default feature, the native library suite loads the actual embedded
-probe and validates switch/fork/exit identity across thread churn. It checks
+probe and validates identities across all six hooks and thread churn. A controlled
+park/unpark workload checks waking on one CPU and wakeup on a thread pinned to
+another CPU; the test restores its threads' original affinity. Tests also check
 child-process exclusion, target death, mismatched birth metadata, a full anchor
-map, ring saturation/recovery, and per-CPU loss accounting. It also verifies
-disabled capture, detachment, Drop, and FD/mapping cleanup after successful and
-partial failed attachment. BTF parsing uses a dev-dependency; Aya loading and
+map, ring saturation/recovery, and per-CPU loss accounting. Native fault injection
+covers identity helper failure, overflowing payload addresses, invalid CPU fields,
+and guard rejection/recovery; it does not force actual nested interrupts. Tests
+verify disabled capture, detachment, Drop, and FD/mapping cleanup after successful
+and partial failed attachment. BTF parsing uses a dev-dependency; Aya loading and
 draining remain test infrastructure until the production backend is implemented.
 These tests require working BPF permissions and fail if loading or attachment
 fails. `--no-default-features` tests only the portable contracts.

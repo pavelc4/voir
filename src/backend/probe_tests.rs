@@ -11,12 +11,17 @@ use voir_wire::{
 
 use crate::observation::{Event, Record, TaskIdentity};
 
+mod wake;
+
 const EPOCH: u64 = 0x1234_5678;
 type Stats = [u64; STAT_COUNT];
-const HOOKS: [(&str, &str); 3] = [
+const HOOKS: [(&str, &str); 6] = [
     ("voir_sched_switch", "sched_switch"),
     ("voir_sched_fork", "sched_process_fork"),
     ("voir_sched_exit", "sched_process_exit"),
+    ("voir_sched_wakeup", "sched_wakeup"),
+    ("voir_sched_wakeup_new", "sched_wakeup_new"),
+    ("voir_sched_waking", "sched_waking"),
 ];
 
 fn descriptors() -> Result<BTreeSet<String>, Box<dyn Error>> {
@@ -103,6 +108,17 @@ fn detach_all(bpf: &mut Ebpf, links: Vec<RawTracePointLinkId>) -> Result<(), Box
 }
 
 fn counters(bpf: &Ebpf) -> Result<Vec<Stats>, Box<dyn Error>> {
+    let guards = PerCpuArray::<_, [u64; voir_wire::GUARD_COUNT]>::try_from(
+        bpf.map("SCHED_GUARD").ok_or("missing reentry guard")?,
+    )?
+    .get(&0, 0)?;
+    for guard in guards.iter() {
+        assert_eq!(
+            &guard[1..],
+            &[0; voir_wire::GUARD_COUNT - 1],
+            "unexpected rejected reentry"
+        );
+    }
     Ok(
         PerCpuArray::<_, Stats>::try_from(bpf.map("SCHED_STATS").ok_or("missing counters")?)?
             .get(&0, 0)?
@@ -144,8 +160,7 @@ fn check_accounting(records: &[Record], stats: &[Stats]) -> u64 {
         let tasks = match record.event {
             Event::Switch { prev, next, .. } => vec![prev, next],
             Event::Fork { parent, child } => vec![parent, child],
-            Event::Exit { task } => vec![task],
-            Event::Wake { .. } => panic!("unexpected wake event"),
+            Event::Exit { task } | Event::Wake { task, .. } => vec![task],
         };
         for task in tasks {
             match task {
@@ -529,8 +544,7 @@ fn lifecycle_churn_preserves_identity_and_does_not_follow_child_processes()
                 assert!(is_target(prev) || is_target(next));
             }
             Event::Fork { parent, child } => assert!(is_target(parent) || is_target(child)),
-            Event::Exit { task } => assert!(is_target(task)),
-            Event::Wake { .. } => panic!("unexpected wake"),
+            Event::Exit { task } | Event::Wake { task, .. } => assert!(is_target(task)),
         }
     }
     let anchor =

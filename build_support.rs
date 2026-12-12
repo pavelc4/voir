@@ -7,10 +7,13 @@ use std::{env, error::Error, fs, io, path::Path, process::Command};
 pub const BPF_TOOLCHAIN: &str = "nightly-2026-11-16";
 const LINKER_VERSION: &str = "bpf-linker 0.13.0";
 const OBJECT_NAME: &str = "voir-ebpf.bpf.o";
-pub const PROGRAMS: [(&str, &str); 3] = [
+pub const PROGRAMS: [(&str, &str); 6] = [
     ("raw_tp/sched_switch", "voir_sched_switch"),
     ("raw_tp/sched_process_fork", "voir_sched_fork"),
     ("raw_tp/sched_process_exit", "voir_sched_exit"),
+    ("raw_tp/sched_wakeup", "voir_sched_wakeup"),
+    ("raw_tp/sched_wakeup_new", "voir_sched_wakeup_new"),
+    ("raw_tp/sched_waking", "voir_sched_waking"),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

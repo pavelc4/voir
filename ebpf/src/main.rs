@@ -1,6 +1,12 @@
 #![no_std]
 #![no_main]
 
+use core::{
+    ops::{Deref, DerefMut},
+    ptr::{read_volatile, write_volatile},
+    sync::atomic::{Ordering, compiler_fence},
+};
+
 use aya_ebpf::{
     bindings::BPF_NOEXIST,
     helpers::{bpf_get_smp_processor_id, bpf_ktime_get_ns, bpf_probe_read_kernel},
@@ -9,11 +15,12 @@ use aya_ebpf::{
     programs::RawTracePointContext,
 };
 use voir_wire::{
-    EXIT_SIZE, ExitRecord, FORK_SIZE, ForkRecord, Header, KIND_EXIT, KIND_FORK, KIND_SWITCH,
-    STAT_ATTEMPTED, STAT_COUNT, STAT_FILTERED, STAT_IDENTITY_FAILED, STAT_INVALID_FIELDS,
-    STAT_MAP_FAILED, STAT_READ_FAILED, STAT_RESERVATION_FAILED, STAT_SUBMITTED, SWITCH_SIZE,
-    SwitchRecord, TASK_EXIT_STATE, TASK_GROUP_LEADER, TASK_OFFSET_COUNT, TASK_PID, TASK_START,
-    TASK_TGID, Task, reported_switch_state,
+    EXIT_SIZE, ExitRecord, FORK_SIZE, ForkRecord, GUARD_COUNT, Header, KIND_EXIT, KIND_FORK,
+    KIND_SWITCH, KIND_WAKEUP, KIND_WAKEUP_NEW, KIND_WAKING, STAT_ATTEMPTED, STAT_COUNT,
+    STAT_FILTERED, STAT_IDENTITY_FAILED, STAT_INVALID_FIELDS, STAT_MAP_FAILED, STAT_READ_FAILED,
+    STAT_RESERVATION_FAILED, STAT_SUBMITTED, SWITCH_SIZE, SwitchRecord, TASK_CPU, TASK_EXIT_STATE,
+    TASK_GROUP_LEADER, TASK_OFFSET_COUNT, TASK_PID, TASK_START, TASK_TGID, Task, WAKE_SIZE,
+    WakeRecord, reported_switch_state,
 };
 
 type Stats = [u64; STAT_COUNT];
@@ -21,6 +28,9 @@ type Offsets = [u64; TASK_OFFSET_COUNT];
 
 #[map]
 static SCHED_STATS: PerCpuArray<[u64; STAT_COUNT]> = PerCpuArray::with_max_entries(1, 0);
+
+#[map]
+static SCHED_GUARD: PerCpuArray<[u64; GUARD_COUNT]> = PerCpuArray::with_max_entries(1, 0);
 
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(2 * 1024 * 1024, 0);
@@ -43,10 +53,52 @@ fn configuration() -> Option<(u64, u32, Offsets)> {
     Some((epoch, tgid, *TASK_OFFSETS.get(0)?))
 }
 
-fn stats() -> Option<&'static mut Stats> {
+struct StatsGuard {
+    active: *mut u64,
+    value: &'static mut Stats,
+}
+
+impl Deref for StatsGuard {
+    type Target = Stats;
+
+    fn deref(&self) -> &Stats {
+        self.value
+    }
+}
+
+impl DerefMut for StatsGuard {
+    fn deref_mut(&mut self) -> &mut Stats {
+        self.value
+    }
+}
+
+impl Drop for StatsGuard {
+    fn drop(&mut self) {
+        compiler_fence(Ordering::Release);
+        // SAFETY: The map slot remains live on this CPU; no stats access follows the release.
+        unsafe { write_volatile(self.active, 0) };
+    }
+}
+
+fn stats(kind: u16) -> Option<StatsGuard> {
     let pointer = SCHED_STATS.get_ptr_mut(0)?;
-    // SAFETY: These process/scheduler hooks cannot nest; their tracepoint wrapper disables preemption.
-    Some(unsafe { &mut *pointer })
+    let guard = SCHED_GUARD.get_ptr_mut(0)?.cast::<u64>();
+    // SAFETY: Aligned map slots remain live; migration is disabled by the raw tracepoint wrapper.
+    if unsafe { read_volatile(guard) } != 0 {
+        // SAFETY: Kinds are 1..=6; Linux's per-program guard excludes same-kind recursion.
+        let rejected = unsafe { &mut *guard.add(usize::from(kind)) };
+        *rejected = rejected.saturating_add(1);
+        return None;
+    }
+    // A nested IRQ before this store finishes and releases its guard before this hook resumes.
+    // SAFETY: Only this CPU accesses the slot; IRQs after the store reject reentry.
+    unsafe { write_volatile(guard, 1) };
+    compiler_fence(Ordering::Acquire);
+    // SAFETY: CPU migration is disabled; the guard excludes interrupting hooks until Drop.
+    Some(StatsGuard {
+        active: guard,
+        value: unsafe { &mut *pointer },
+    })
 }
 
 fn read<T: Copy>(task: u64, offset: u64) -> Result<T, ()> {
@@ -129,7 +181,7 @@ pub fn voir_sched_switch(context: RawTracePointContext) -> u32 {
     let Some((epoch, target, offsets)) = configuration() else {
         return 0;
     };
-    let Some(stats) = stats() else {
+    let Some(mut stats) = stats(KIND_SWITCH) else {
         return 0;
     };
     let time = clock();
@@ -142,13 +194,13 @@ pub fn voir_sched_switch(context: RawTracePointContext) -> u32 {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(prev_pointer, prev, target, &offsets, stats)
-        && !selected(next_pointer, next, target, &offsets, stats)
+    if !selected(prev_pointer, prev, target, &offsets, &mut stats)
+        && !selected(next_pointer, next, target, &offsets, &mut stats)
     {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
     }
-    let Some(header) = header(KIND_SWITCH, SWITCH_SIZE, epoch, time, stats) else {
+    let Some(header) = header(KIND_SWITCH, SWITCH_SIZE, epoch, time, &mut stats) else {
         return 0;
     };
     let Ok(exit_state) = read::<u32>(prev_pointer, offsets[TASK_EXIT_STATE]) else {
@@ -166,7 +218,7 @@ pub fn voir_sched_switch(context: RawTracePointContext) -> u32 {
             next,
             prev_state,
         },
-        stats,
+        &mut stats,
     );
     0
 }
@@ -180,7 +232,9 @@ pub fn voir_sched_fork(context: RawTracePointContext) -> u32 {
     let Some((epoch, target, offsets)) = configuration() else {
         return 0;
     };
-    let Some(stats) = stats() else { return 0 };
+    let Some(mut stats) = stats(KIND_FORK) else {
+        return 0;
+    };
     let time = clock();
     let parent_pointer = context.arg::<u64>(0);
     let child_pointer = context.arg::<u64>(1);
@@ -191,20 +245,20 @@ pub fn voir_sched_fork(context: RawTracePointContext) -> u32 {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(parent_pointer, parent, target, &offsets, stats)
-        && !selected(child_pointer, child, target, &offsets, stats)
+    if !selected(parent_pointer, parent, target, &offsets, &mut stats)
+        && !selected(child_pointer, child, target, &offsets, &mut stats)
     {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
     }
-    if let Some(header) = header(KIND_FORK, FORK_SIZE, epoch, time, stats) {
+    if let Some(header) = header(KIND_FORK, FORK_SIZE, epoch, time, &mut stats) {
         submit(
             ForkRecord {
                 header,
                 parent,
                 child,
             },
-            stats,
+            &mut stats,
         );
     }
     0
@@ -219,21 +273,90 @@ pub fn voir_sched_exit(context: RawTracePointContext) -> u32 {
     let Some((epoch, target, offsets)) = configuration() else {
         return 0;
     };
-    let Some(stats) = stats() else { return 0 };
+    let Some(mut stats) = stats(KIND_EXIT) else {
+        return 0;
+    };
     let time = clock();
     let pointer = context.arg::<u64>(0);
     let Ok(task) = identity(pointer, &offsets) else {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(pointer, task, target, &offsets, stats) {
+    if !selected(pointer, task, target, &offsets, &mut stats) {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
     }
-    if let Some(header) = header(KIND_EXIT, EXIT_SIZE, epoch, time, stats) {
-        submit(ExitRecord { header, task }, stats);
+    if let Some(header) = header(KIND_EXIT, EXIT_SIZE, epoch, time, &mut stats) {
+        submit(ExitRecord { header, task }, &mut stats);
     }
     0
+}
+
+fn wake(context: &RawTracePointContext, kind: u16) -> u32 {
+    let Some((epoch, target, offsets)) = configuration() else {
+        return 0;
+    };
+    let Some(mut stats) = stats(kind) else {
+        return 0;
+    };
+    let time = clock();
+    let pointer = context.arg::<u64>(0);
+    let Ok(task) = identity(pointer, &offsets) else {
+        stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
+        return 0;
+    };
+    if !selected(pointer, task, target, &offsets, &mut stats) {
+        stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
+        return 0;
+    }
+    let Some(header) = header(kind, WAKE_SIZE, epoch, time, &mut stats) else {
+        return 0;
+    };
+    let Ok(target_cpu) = read::<u32>(pointer, offsets[TASK_CPU]) else {
+        stats[STAT_READ_FAILED] += 1;
+        return 0;
+    };
+    if target_cpu > i32::MAX as u32 {
+        stats[STAT_INVALID_FIELDS] += 1;
+        return 0;
+    }
+    submit(
+        WakeRecord {
+            header,
+            task,
+            target_cpu,
+            reserved: 0,
+        },
+        &mut stats,
+    );
+    0
+}
+
+#[raw_tracepoint(tracepoint = "sched_wakeup")]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Aya constructs the context by value"
+)]
+pub fn voir_sched_wakeup(context: RawTracePointContext) -> u32 {
+    wake(&context, KIND_WAKEUP)
+}
+
+#[raw_tracepoint(tracepoint = "sched_wakeup_new")]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Aya constructs the context by value"
+)]
+pub fn voir_sched_wakeup_new(context: RawTracePointContext) -> u32 {
+    wake(&context, KIND_WAKEUP_NEW)
+}
+
+#[raw_tracepoint(tracepoint = "sched_waking")]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Aya constructs the context by value"
+)]
+pub fn voir_sched_waking(context: RawTracePointContext) -> u32 {
+    wake(&context, KIND_WAKING)
 }
 
 #[unsafe(link_section = "license")]

@@ -2,7 +2,8 @@ use std::{error::Error, fmt};
 
 use btfparse::{Offset, Readable, TypeInformation, TypeVariant};
 use voir_wire::{
-    TASK_EXIT_STATE, TASK_GROUP_LEADER, TASK_OFFSET_COUNT, TASK_PID, TASK_START, TASK_TGID,
+    TASK_CPU, TASK_EXIT_STATE, TASK_GROUP_LEADER, TASK_OFFSET_COUNT, TASK_PID, TASK_START,
+    TASK_TGID,
 };
 
 #[derive(Debug)]
@@ -132,7 +133,52 @@ fn prototype(
     Ok(())
 }
 
-pub(super) fn validate(bytes: &[u8]) -> Result<[u64; TASK_OFFSET_COUNT], Box<dyn Error>> {
+fn wake_cpu_offset(info: &TypeInformation, task: &btfparse::Struct) -> Result<u64, Box<dyn Error>> {
+    // arm64 Linux 6.6 task_cpu(p) reads p->thread_info.cpu, including at sched_waking.
+    let mut members = task
+        .member_list()
+        .iter()
+        .filter(|field| field.name().as_deref() == Some("thread_info"));
+    let field = members.next().ok_or(UnsupportedBtf("thread_info"))?;
+    let Offset::ByteOffset(base) = field.offset() else {
+        return Err(UnsupportedBtf("thread_info offset").into());
+    };
+    let (_, TypeVariant::Struct(thread_info)) = resolve(info, field.tid())? else {
+        return Err(UnsupportedBtf("thread_info type").into());
+    };
+    if members.next().is_some()
+        || thread_info.name().as_deref() != Some("thread_info")
+        || usize::try_from(base)?
+            .checked_add(*thread_info.size())
+            .is_none_or(|end| end > *task.size())
+    {
+        return Err(UnsupportedBtf("thread_info bounds/type").into());
+    }
+    let mut members = thread_info
+        .member_list()
+        .iter()
+        .filter(|field| field.name().as_deref() == Some("cpu"));
+    let cpu = members.next().ok_or(UnsupportedBtf("thread_info.cpu"))?;
+    let Offset::ByteOffset(offset) = cpu.offset() else {
+        return Err(UnsupportedBtf("thread_info.cpu offset").into());
+    };
+    let offset = u64::from(offset);
+    let combined = u64::from(base)
+        .checked_add(offset)
+        .ok_or(UnsupportedBtf("CPU offset overflow"))?;
+    if members.next().is_some()
+        || !integer(info, cpu.tid(), 4, false, false)
+        || combined % 4 != 0
+        || offset
+            .checked_add(4)
+            .is_none_or(|end| end > u64::try_from(*thread_info.size()).unwrap_or(0))
+    {
+        return Err(UnsupportedBtf("thread_info.cpu bounds/type").into());
+    }
+    Ok(combined)
+}
+
+fn parse(bytes: &[u8]) -> Result<TypeInformation, Box<dyn Error>> {
     if bytes.get(..4) != Some(&[0x9f, 0xeb, 1, 0]) || bytes.len() > 64 * 1024 * 1024 {
         return Err(UnsupportedBtf("little-endian BTF v1 header/size").into());
     }
@@ -160,10 +206,14 @@ pub(super) fn validate(bytes: &[u8]) -> Result<[u64; TASK_OFFSET_COUNT], Box<dyn
     {
         return Err(UnsupportedBtf("type/string section bounds").into());
     }
-    let info = TypeInformation::new(&Bytes(bytes)).map_err(InvalidBtf)?;
+    Ok(TypeInformation::new(&Bytes(bytes)).map_err(InvalidBtf)?)
+}
+
+pub(super) fn validate(bytes: &[u8]) -> Result<[u64; TASK_OFFSET_COUNT], Box<dyn Error>> {
+    let info = parse(bytes)?;
     let switch = trace_prototype(&info, "btf_trace_sched_switch")?;
-    let prev = switch
-        .parameter_list()
+    let params = switch.parameter_list();
+    let prev = params
         .get(2)
         .ok_or(UnsupportedBtf("switch prev argument"))?;
     let (_, TypeVariant::Ptr(pointer)) = resolve(&info, prev.tid())? else {
@@ -208,6 +258,7 @@ pub(super) fn validate(bytes: &[u8]) -> Result<[u64; TASK_OFFSET_COUNT], Box<dyn
         }
         offsets[index] = u64::from(offset);
     }
+    offsets[TASK_CPU] = wake_cpu_offset(&info, task)?;
     prototype(
         &info,
         "btf_trace_sched_switch",
@@ -225,12 +276,14 @@ pub(super) fn validate(bytes: &[u8]) -> Result<[u64; TASK_OFFSET_COUNT], Box<dyn
         task_id,
         &[Parameter::Task, Parameter::Task],
     )?;
-    prototype(
-        &info,
+    for name in [
         "btf_trace_sched_process_exit",
-        task_id,
-        &[Parameter::Task],
-    )?;
+        "btf_trace_sched_wakeup",
+        "btf_trace_sched_wakeup_new",
+        "btf_trace_sched_waking",
+    ] {
+        prototype(&info, name, task_id, &[Parameter::Task])?;
+    }
     Ok(offsets)
 }
 

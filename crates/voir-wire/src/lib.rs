@@ -49,13 +49,17 @@ pub const STAT_MAP_FAILED: usize = 6;
 pub const STAT_FILTERED: usize = 7;
 pub const STAT_COUNT: usize = 8;
 
+/// `SCHED_GUARD` slot zero is active; slots indexed by kind count rejected reentry.
+pub const GUARD_COUNT: usize = 7;
+
 /// Loader-validated `task_struct` offsets in the `TASK_OFFSETS` map.
 pub const TASK_PID: usize = 0;
 pub const TASK_TGID: usize = 1;
 pub const TASK_START: usize = 2;
 pub const TASK_GROUP_LEADER: usize = 3;
 pub const TASK_EXIT_STATE: usize = 4;
-pub const TASK_OFFSET_COUNT: usize = 5;
+pub const TASK_CPU: usize = 5;
+pub const TASK_OFFSET_COUNT: usize = 6;
 
 /// Linux 6.6 scheduler reporting, gated by the verified adapter and raw prototype.
 #[must_use]
@@ -174,7 +178,8 @@ impl SwitchRecord {
 pub struct WakeRecord {
     pub header: Header,
     pub task: Task,
-    /// Destination CPU, independent of the header's probe/source CPU.
+    /// `task_cpu` at this hook, independent of the header's probe/source CPU.
+    /// Waking precedes CPU selection, so its value may change before wakeup.
     pub target_cpu: u32,
     pub reserved: u32,
 }

@@ -36,6 +36,16 @@ impl Fixture {
 }
 
 fn fixture(field_type: u32, bit_offset: u32, duplicate: bool, switch_state: u32) -> Vec<u8> {
+    fixture_with_wake(
+        (field_type, bit_offset, duplicate, switch_state),
+        (4, 64, 6),
+    )
+}
+
+fn fixture_with_wake(
+    (field_type, bit_offset, duplicate, switch_state): (u32, u32, bool, u32),
+    (cpu_type, cpu_offset, wake_task): (u32, u32, u32),
+) -> Vec<u8> {
     let mut f = Fixture {
         strings: vec![0],
         types: vec![],
@@ -54,6 +64,7 @@ fn fixture(field_type: u32, bit_offset: u32, duplicate: bool, switch_state: u32)
         ("start_boottime", 2, 64),
         ("group_leader", 6, 128),
         ("exit_state", 1, 192),
+        ("thread_info", 8, 256),
     ] {
         fields.extend([f.string(name), ty, offset]);
     }
@@ -61,11 +72,24 @@ fn fixture(field_type: u32, bit_offset: u32, duplicate: bool, switch_state: u32)
         fields.extend([f.string("pid"), 1, 0]);
     }
     let count = u32::try_from(fields.len() / 3).unwrap();
-    assert_eq!(f.ty("task_struct", (4 << 24) | count, 32, &fields), 7);
+    assert_eq!(f.ty("task_struct", (4 << 24) | count, 48, &fields), 7);
+    let cpu_name = f.string("cpu");
+    assert_eq!(
+        f.ty(
+            "thread_info",
+            (4 << 24) | 1,
+            16,
+            &[cpu_name, cpu_type, cpu_offset]
+        ),
+        8
+    );
     for (name, params) in [
         ("btf_trace_sched_switch", vec![5, 3, 6, 6, switch_state]),
         ("btf_trace_sched_process_fork", vec![5, 6, 6]),
         ("btf_trace_sched_process_exit", vec![5, 6]),
+        ("btf_trace_sched_wakeup", vec![5, wake_task]),
+        ("btf_trace_sched_wakeup_new", vec![5, wake_task]),
+        ("btf_trace_sched_waking", vec![5, wake_task]),
     ] {
         let params: Vec<u32> = params.into_iter().flat_map(|ty| [0, ty]).collect();
         let id = f.ty(
@@ -84,7 +108,7 @@ fn fixture(field_type: u32, bit_offset: u32, duplicate: bool, switch_state: u32)
 fn task_fields_and_raw_hook_prototypes_are_checked_together() {
     assert_eq!(
         validate(&fixture(1, 0, false, 4)).unwrap(),
-        [0, 4, 8, 16, 24]
+        [0, 4, 8, 16, 24, 40]
     );
 }
 
@@ -107,7 +131,37 @@ fn duplicate_struct_names_do_not_override_the_type_used_by_hooks() {
     bytes.splice(strings..strings, extra);
     bytes[12..16].copy_from_slice(&(type_len + 12).to_le_bytes());
     bytes[16..20].copy_from_slice(&(type_len + 12).to_le_bytes());
-    assert_eq!(validate(&bytes).unwrap(), [0, 4, 8, 16, 24]);
+    assert_eq!(validate(&bytes).unwrap(), [0, 4, 8, 16, 24, 40]);
+}
+
+#[test]
+fn wake_hooks_and_the_nested_cpu_field_must_match_the_verified_abi() {
+    for cpu in [
+        (1, 64, 6),
+        (2, 64, 6),
+        (6, 64, 6),
+        (4, 8, 6),
+        (4, 128, 6),
+        (4, 64, 1),
+        (4, 64, 5),
+    ] {
+        assert!(validate(&fixture_with_wake((1, 0, false, 4), cpu)).is_err());
+    }
+    for name in [
+        "btf_trace_sched_waking",
+        "btf_trace_sched_wakeup",
+        "btf_trace_sched_wakeup_new",
+        "thread_info",
+        "cpu",
+    ] {
+        let mut bytes = fixture(1, 0, false, 4);
+        let start = bytes
+            .windows(name.len())
+            .position(|part| part == name.as_bytes())
+            .unwrap();
+        bytes[start] = b'X';
+        assert!(validate(&bytes).is_err(), "missing {name}");
+    }
 }
 
 #[test]
@@ -115,7 +169,7 @@ fn wrong_types_offsets_duplicates_and_raw_abi_are_rejected() {
     for bytes in [
         fixture(2, 0, false, 4),
         fixture(1, 8, false, 4),
-        fixture(1, 256, false, 4),
+        fixture(1, 384, false, 4),
         fixture(1, 0, true, 4),
         fixture(1, 0, false, 1),
         fixture(1, 0, false, 6),

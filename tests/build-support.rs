@@ -87,21 +87,25 @@ fn wrong_machine_endian_kind_or_missing_program_is_rejected() {
 }
 
 #[test]
-fn a_bundle_missing_any_required_lifecycle_hook_is_rejected() {
+fn a_bundle_missing_any_required_hook_is_rejected() {
     let bytes = fixture(Architecture::Bpf, Endianness::Little, CODE, true);
-    for name in [
-        "raw_tp/sched_process_fork",
-        "raw_tp/sched_process_exit",
-        "voir_sched_fork",
-        "voir_sched_exit",
-    ] {
+    for name in support::PROGRAMS
+        .into_iter()
+        .flat_map(|(section, symbol)| [section, symbol])
+    {
         let mut incomplete = bytes.clone();
+        let terminated = format!("{name}\0");
         let start = incomplete
-            .windows(name.len())
-            .position(|part| part == name.as_bytes())
+            .windows(terminated.len())
+            .position(|part| part == terminated.as_bytes())
             .unwrap();
         incomplete[start] = b'X';
-        assert!(validate_object(&incomplete).is_err());
+        assert!(
+            validate_object(&incomplete)
+                .unwrap_err()
+                .to_string()
+                .contains(name)
+        );
     }
 }
 

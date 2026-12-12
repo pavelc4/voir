@@ -63,6 +63,7 @@ pub(super) fn stream(cpus: usize) -> Stream {
         7.try_into().unwrap(),
         8.try_into().unwrap(),
         cpus.try_into().unwrap(),
+        8.try_into().unwrap(),
     )
     .unwrap()
 }
@@ -73,6 +74,7 @@ fn ordered_records_on_each_cpu_finish_with_clean_health() {
     stream.observe(fork(7, 1, 10, 0)).unwrap();
     stream.observe(exit(7, 1, 20, 1)).unwrap();
     stream.finish(&health(7, &[(1, 1), (1, 1)])).unwrap();
+    while stream.next().unwrap().is_some() {}
     assert!(stream.registry().entries().unwrap().any(|entry| {
         matches!(entry.status, registry::Status::Active { key, .. } if key.epoch.get() == 7)
     }));
@@ -119,6 +121,8 @@ fn final_health_catches_a_lost_last_record_without_a_following_gap() {
 fn restart_after_loss_allocates_a_new_epoch_and_resets_sequences() {
     let mut stream = stream(1);
     stream.observe(fork(7, 1, 10, 0)).unwrap();
+    stream.advance(11).unwrap();
+    stream.next().unwrap().unwrap();
     let registry::Status::Active { key: old_key, .. } =
         stream.registry().entries().unwrap().next().unwrap().status
     else {
@@ -128,6 +132,7 @@ fn restart_after_loss_allocates_a_new_epoch_and_resets_sequences() {
     assert_eq!(stream.restart().unwrap().get(), 8);
     stream.observe(fork(8, 1, 30, 0)).unwrap();
     stream.finish(&health(8, &[(1, 1)])).unwrap();
+    stream.next().unwrap().unwrap();
     assert!(stream.registry().entries().unwrap().all(|entry| {
         matches!(entry.status, registry::Status::Active { key, .. } if key.epoch.get() == 8)
     }));
@@ -175,7 +180,7 @@ fn leading_gaps_duplicates_and_regressions_are_rejected_per_cpu() {
             continuity.observe(fork(7, next, 20, 0).meta),
             Err(Error::Sequence { cpu: 0, expected: value, actual }) if value == expected && actual == next
         ));
-        assert_eq!(continuity.last[0], first);
+        assert_eq!(continuity.last[0].0, first);
         assert!(matches!(
             continuity.observe(fork(7, 1, 20, 1).meta),
             Err(Error::Invalidated)
@@ -201,7 +206,7 @@ fn wrong_epoch_or_cpu_cannot_seed_a_registry_slot() {
             count: 1
         })
     ));
-    assert_eq!(wrong_cpu.continuity.last, [0]);
+    assert_eq!(wrong_cpu.continuity.last, [(0, 0)]);
     assert!(matches!(
         wrong_cpu.registry().entries(),
         Err(registry::Error::Invalidated)
@@ -318,7 +323,7 @@ fn undelivered_submissions_missing_last_attempts_and_counter_resets_are_detected
 #[test]
 fn exhausted_sequences_and_epochs_never_wrap_or_reopen_the_same_epoch() {
     let mut continuity = Continuity::new(7.try_into().unwrap(), 1.try_into().unwrap()).unwrap();
-    continuity.last[0] = u64::MAX - 1;
+    continuity.last[0].0 = u64::MAX - 1;
     continuity.observe(fork(7, u64::MAX, 10, 0).meta).unwrap();
     assert!(matches!(
         continuity.observe(fork(7, 1, 20, 0).meta),
@@ -386,12 +391,11 @@ fn seed_candidates_and_registry_failures_share_stream_invalidation() {
     stream.observe(fork(8, 1, 30, 0)).unwrap();
     assert!(matches!(
         stream.observe(exit(8, 2, 20, 0)),
-        Err(Error::Registry(registry::Error::Stream(
-            super::super::scheduler::Error::OutOfOrder {
-                last_ns: 30,
-                actual_ns: 20
-            }
-        )))
+        Err(Error::CpuTime {
+            cpu: 0,
+            last_ns: 30,
+            actual_ns: 20
+        })
     ));
     assert!(matches!(
         stream.finish(&health(8, &[(2, 2)])),

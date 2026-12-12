@@ -10,9 +10,12 @@ use voir_wire::{
 
 use crate::observation::{Meta, Record, health::Health};
 
-use super::identity::{
-    BirthSample, TaskInterval,
-    registry::{self, Registry},
+use super::{
+    identity::{
+        BirthSample, TaskInterval,
+        registry::{self, Registry},
+    },
+    reorder::{self, Queue},
 };
 
 #[derive(Debug)]
@@ -33,6 +36,11 @@ pub(crate) enum Error {
     },
     SequenceExhausted {
         cpu: usize,
+    },
+    CpuTime {
+        cpu: u32,
+        last_ns: u64,
+        actual_ns: u64,
     },
     CpuCount {
         expected: usize,
@@ -63,6 +71,10 @@ pub(crate) enum Error {
         submitted: u64,
     },
     Registry(registry::Error),
+    Reorder(reorder::Error),
+    Pending {
+        count: usize,
+    },
     StillOpen,
     EpochExhausted,
     Finished,
@@ -78,7 +90,7 @@ enum Phase {
 
 pub(crate) struct Continuity {
     epoch: NonZeroU64,
-    last: Vec<u64>,
+    last: Vec<(u64, u64)>,
     phase: Phase,
 }
 
@@ -87,7 +99,7 @@ impl Continuity {
         let mut last = Vec::new();
         last.try_reserve_exact(cpus.get())
             .map_err(Error::Allocation)?;
-        last.resize(cpus.get(), 0);
+        last.resize(cpus.get(), (0, 0));
         Ok(Self {
             epoch,
             last,
@@ -135,6 +147,7 @@ impl Continuity {
                 count,
             })?;
             let expected = last
+                .0
                 .checked_add(1)
                 .ok_or(Error::SequenceExhausted { cpu })?;
             if meta.sequence.get() != expected {
@@ -144,7 +157,14 @@ impl Continuity {
                     actual: meta.sequence.get(),
                 });
             }
-            *last = expected;
+            if meta.ktime_ns < last.1 {
+                return Err(Error::CpuTime {
+                    cpu: meta.cpu,
+                    last_ns: last.1,
+                    actual_ns: meta.ktime_ns,
+                });
+            }
+            *last = (expected, meta.ktime_ns);
             Ok(())
         })();
         self.invalidate(result)
@@ -169,7 +189,8 @@ impl Continuity {
                     identity: health.identity_errors,
                 });
             }
-            for (cpu, (health, &observed)) in health.per_cpu.iter().zip(&self.last).enumerate() {
+            for (cpu, (health, &(observed, _))) in health.per_cpu.iter().zip(&self.last).enumerate()
+            {
                 if health.busy {
                     return Err(Error::Busy { cpu });
                 }
@@ -216,11 +237,12 @@ impl Continuity {
     }
 }
 
-/// Requires timestamp-ordered input; discard all epoch output if continuity or final health fails.
+/// Discard all epoch output if input, ordering, reconstruction or final health fails.
 pub(crate) struct Stream {
     process: NonZeroU32,
     thread_limit: NonZeroUsize,
     continuity: Continuity,
+    queue: Queue,
     registry: Registry,
 }
 
@@ -230,11 +252,13 @@ impl Stream {
         epoch: NonZeroU64,
         thread_limit: NonZeroUsize,
         cpus: NonZeroUsize,
+        record_limit: NonZeroUsize,
     ) -> Result<Self, Error> {
         Ok(Self {
             process,
             thread_limit,
             continuity: Continuity::new(epoch, cpus)?,
+            queue: Queue::new(record_limit).map_err(Error::Reorder)?,
             registry: Registry::new(process, epoch, thread_limit).map_err(Error::Registry)?,
         })
     }
@@ -243,31 +267,63 @@ impl Stream {
         if result.is_err() {
             self.continuity.phase = Phase::Invalidated;
             self.registry.invalidate();
+            self.queue.reset();
         }
         result
     }
 
     pub(crate) fn seed(&mut self, tid: NonZeroU32, sample: BirthSample) -> Result<(), Error> {
-        let result = self
-            .continuity
-            .open()
-            .and_then(|()| self.registry.seed(tid, sample).map_err(Error::Registry));
+        let result = self.continuity.open().and_then(|()| {
+            if self
+                .continuity
+                .last
+                .iter()
+                .any(|&(sequence, _)| sequence != 0)
+            {
+                return Err(Error::Registry(registry::Error::SamplesAfterEvents));
+            }
+            self.registry.seed(tid, sample).map_err(Error::Registry)
+        });
         self.accept(result)
     }
 
-    pub(crate) fn observe(&mut self, record: Record) -> Result<[Option<TaskInterval>; 2], Error> {
+    pub(crate) fn observe(&mut self, record: Record) -> Result<(), Error> {
         let result = self
             .continuity
             .observe(record.meta)
-            .and_then(|()| self.registry.observe(record).map_err(Error::Registry));
+            .and_then(|()| self.queue.push(record).map_err(Error::Reorder));
         self.accept(result)
     }
 
+    /// Caller policy in kernel-monotonic nanoseconds; drain ready work even without new I/O.
+    pub(crate) fn advance(&mut self, before_ns: u64) -> Result<(), Error> {
+        let result = self
+            .continuity
+            .open()
+            .and_then(|()| self.queue.advance(before_ns).map_err(Error::Reorder));
+        self.accept(result)
+    }
+
+    /// One record per call bounds work; None leaves records at or beyond the watermark pending.
+    pub(crate) fn next(&mut self) -> Result<Option<[Option<TaskInterval>; 2]>, Error> {
+        let record = match self.continuity.phase {
+            Phase::Open => self.queue.pop_ready(),
+            Phase::Finished => self.queue.pop(),
+            Phase::Invalidated => return Err(Error::Invalidated),
+        };
+        let result = record
+            .map(|record| self.registry.observe(record).map_err(Error::Registry))
+            .transpose();
+        self.accept(result)
+    }
+
+    /// Clean stopped/drained transport permits flushing all queued records through `next()`.
     pub(crate) fn finish(&mut self, health: &Health) -> Result<(), Error> {
         let result = self.continuity.finish(health);
         self.accept(result)
     }
 
+    /// Only the reduced prefix is visible; open-interval queries remain provisional.
     pub(crate) fn registry(&self) -> &Registry {
         &self.registry
     }
@@ -277,6 +333,11 @@ impl Stream {
         if self.continuity.phase == Phase::Open {
             return Err(Error::StillOpen);
         }
+        if self.queue.len() != 0 {
+            return Err(Error::Pending {
+                count: self.queue.len(),
+            });
+        }
         let epoch = self
             .continuity
             .epoch
@@ -285,7 +346,8 @@ impl Stream {
         let registry =
             Registry::new(self.process, epoch, self.thread_limit).map_err(Error::Registry)?;
         self.registry = registry;
-        self.continuity.last.fill(0);
+        self.queue.reset();
+        self.continuity.last.fill((0, 0));
         self.continuity.epoch = epoch;
         self.continuity.phase = Phase::Open;
         Ok(epoch)
@@ -295,5 +357,11 @@ impl Stream {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod ordering;
+
 #[cfg(all(test, voir_dhat, not(target_os = "android")))]
 mod memory;
+
+#[cfg(all(test, voir_dhat, not(target_os = "android")))]
+mod ordering_memory;

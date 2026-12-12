@@ -129,6 +129,7 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
         continuity.observe(record.meta).unwrap();
     }
     continuity.finish(&health).unwrap();
+    check_reordering(&records, &health);
     assert_lifetime(&records, tid, ticks);
     for expected in [WakeKind::Wakeup, WakeKind::WakeupNew, WakeKind::Waking] {
         assert!(
@@ -155,6 +156,76 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
     assert_eq!(descriptors()?, baseline);
     assert_eq!(ring_mappings()?, mappings);
     Ok(())
+}
+
+fn check_reordering(records: &[Record], health: &Health) {
+    use crate::engine::{
+        reorder::Queue,
+        stream::{Continuity, Error, Stream},
+    };
+
+    let mut queue = Queue::new(records.len().try_into().unwrap()).unwrap();
+    let mut arrival =
+        Continuity::new(health.epoch, health.per_cpu.len().try_into().unwrap()).unwrap();
+    let mut last_arrival = 0;
+    let mut inversions = 0;
+    for cpu in (0..health.per_cpu.len()).rev() {
+        for &record in records
+            .iter()
+            .filter(|record| usize::try_from(record.meta.cpu) == Ok(cpu))
+        {
+            inversions += usize::from(record.meta.ktime_ns < last_arrival);
+            last_arrival = record.meta.ktime_ns;
+            arrival.observe(record.meta).unwrap();
+            queue.push(record).unwrap();
+        }
+    }
+    assert_eq!(queue.len(), records.len());
+    assert_eq!(queue.pop_ready(), None);
+    arrival.finish(health).unwrap();
+    let mut output =
+        Continuity::new(health.epoch, health.per_cpu.len().try_into().unwrap()).unwrap();
+    let mut last_ns = 0;
+    let mut emitted = 0;
+    while let Some(record) = queue.pop() {
+        assert!(record.meta.ktime_ns >= last_ns);
+        last_ns = record.meta.ktime_ns;
+        output.observe(record.meta).unwrap();
+        emitted += 1;
+    }
+    assert_eq!(emitted, records.len());
+    output.finish(health).unwrap();
+
+    let new_stream = || {
+        Stream::new(
+            std::process::id().try_into().unwrap(),
+            health.epoch,
+            128.try_into().unwrap(),
+            health.per_cpu.len().try_into().unwrap(),
+            1.try_into().unwrap(),
+        )
+        .unwrap()
+    };
+    let mut full = new_stream();
+    full.observe(records[0]).unwrap();
+    assert!(matches!(
+        full.observe(records[1]),
+        Err(Error::Reorder(crate::engine::reorder::Error::Capacity {
+            limit: 1
+        }))
+    ));
+    assert!(full.registry().entries().is_err());
+    let mut late = new_stream();
+    let before_ns = records[0].meta.ktime_ns.checked_add(1).unwrap();
+    late.advance(before_ns).unwrap();
+    assert!(matches!(
+        late.observe(records[0]),
+        Err(Error::Reorder(crate::engine::reorder::Error::Late { .. }))
+    ));
+    assert!(late.registry().entries().is_err());
+    println!(
+        "reorder capture: records={emitted}, cpu_group_inversions={inversions}, timestamp_regressions=0, per_cpu_order=ok, capacity=invalidated, late=invalidated"
+    );
 }
 
 #[test]

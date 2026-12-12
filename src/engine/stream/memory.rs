@@ -6,7 +6,7 @@ fn continuity_and_registry_keep_reserved_memory_during_churn_and_invalidation() 
     let mut stream = stream(8);
     let mut final_health = health(7, &[(0, 0); 8]);
     let setup = dhat::HeapStats::get();
-    dhat::assert_eq!(setup.total_blocks, 3);
+    dhat::assert_eq!(setup.total_blocks, 4);
     let mut sequences = [0; 8];
     for generation in 0..10_000_u64 {
         let cpu = usize::try_from(generation % 8).unwrap();
@@ -21,7 +21,9 @@ fn continuity_and_registry_keep_reserved_memory_during_churn_and_invalidation() 
             parent: task(42, 100),
             child: task(43, 200 + generation),
         };
-        let output = std::hint::black_box(stream.observe(std::hint::black_box(birth))).unwrap();
+        stream.observe(std::hint::black_box(birth)).unwrap();
+        stream.advance(generation * 10 + 1).unwrap();
+        let output = std::hint::black_box(stream.next()).unwrap().unwrap();
         for interval in output.into_iter().flatten() {
             assert!(interval.interval.start_ns < interval.interval.end_ns);
         }
@@ -35,7 +37,9 @@ fn continuity_and_registry_keep_reserved_memory_during_churn_and_invalidation() 
         death.event = crate::observation::Event::Exit {
             task: task(43, 200 + generation),
         };
-        let output = std::hint::black_box(stream.observe(std::hint::black_box(death))).unwrap();
+        stream.observe(std::hint::black_box(death)).unwrap();
+        stream.advance(generation * 10 + 6).unwrap();
+        let output = std::hint::black_box(stream.next()).unwrap().unwrap();
         let interval = output[0].unwrap();
         assert_eq!(interval.key.incarnation.get(), generation + 1);
         assert_eq!(interval.interval.end_ns - interval.interval.start_ns, 5);

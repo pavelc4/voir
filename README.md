@@ -23,4 +23,25 @@ Host development checks:
 cargo fmt --all -- --check
 cargo test --locked --offline
 cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+python3 .cargo/test-adb-runner.py
 ```
+
+Native tests require a physical Android arm64 device, adb, Python 3, an installed
+Rust `aarch64-linux-android` target, and an Android NDK. Select the NDK path for
+your machine and export its linker explicitly; the repository does not set a
+default build target or an absolute NDK path:
+
+```sh
+export ANDROID_NDK_HOME=/path/to/android-ndk
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+export ANDROID_SERIAL=dc9358e0
+export VOIR_ANDROID_DEVICE=marble
+cargo test --target aarch64-linux-android --lib --tests --locked --offline -- --test-threads=1
+```
+
+The Cargo runner verifies device identity and `su` access, then checks UID 0 in
+the context launching each test. It deploys into a unique temporary directory,
+preserves arguments and exit status, and removes only its own files. Missing
+hardware/root, emulator targets, incomplete status, and suites with no executed
+tests fail. The runner is for libtest binaries; it does not run examples.
+Root execution does not establish BPF loading or attachment support.

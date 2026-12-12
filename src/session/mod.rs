@@ -1,4 +1,18 @@
 mod config;
+#[cfg(any(
+    all(test, any(target_os = "linux", target_os = "android")),
+    all(
+        feature = "ebpf",
+        target_os = "android",
+        target_arch = "aarch64",
+        target_endian = "little"
+    )
+))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "The Mio reactor precedes the public Session")
+)]
+mod reactor;
 mod target;
 
 #[cfg(any(

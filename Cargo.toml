@@ -5,11 +5,17 @@ edition = "2024"
 description = "Android workload observation through eBPF"
 build = "build.rs"
 publish = false
+exclude = ["ebpf/**"]
 
 [workspace]
 resolver = "3"
 members = ["crates/voir-wire"]
 default-members = [".", "crates/voir-wire"]
+exclude = ["ebpf"]
+
+[features]
+default = ["ebpf"]
+ebpf = []
 
 [dependencies]
 voir-wire = { version = "0.1.0", path = "crates/voir-wire" }
@@ -25,3 +31,12 @@ pedantic = "warn"
 
 [target.'cfg(not(target_os = "android"))'.dev-dependencies]
 dhat = "0.3.3"
+
+[target.'cfg(target_os = "android")'.dev-dependencies]
+aya = "0.16.0"
+
+[build-dependencies]
+object = { version = "0.41.1", default-features = false, features = ["read_core", "elf", "std"] }
+
+[dev-dependencies]
+object = { version = "0.41.1", default-features = false, features = ["read_core", "elf", "std", "write_std"] }

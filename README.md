@@ -14,14 +14,37 @@ and return typed errors with rejected values. Device page-size compatibility,
 resource allocation, and collector support are not checked by configuration.
 The defaults are initial settings, not measured capacities.
 
-Collectors and the Mio event loop remain pending. The build script is present;
-it does not compile an eBPF program yet.
+Scheduler record collection and the Mio event loop remain pending. The minimum
+eBPF probe counts `sched_switch` invocations per CPU for native build/load tests;
+it does not emit wire records or expose a live session.
 
 The internal `voir-wire` workspace crate defines version-one little-endian
 scheduler/lifecycle records. A private decoder validates their bytes before
 constructing observation values. Wire types and decoded records are not public
 `voir` APIs, and no live collector produces them yet. See the wire crate's
 rustdoc for field and clock semantics.
+
+The default `ebpf` feature prepares an object only for little-endian Android
+arm64 consumers. Host builds and `--no-default-features` skip the kernel build.
+In a checkout, root `build.rs` invokes the separate `ebpf/` workspace with its
+own lockfile and `nightly-2026-11-16`, strips inherited userspace build settings,
+and builds offline into `OUT_DIR/bpf-target`. Install the prerequisites and fetch
+the pinned dependencies before the first Android source build:
+
+```sh
+rustup toolchain install nightly-2026-11-16 --profile minimal --component rust-src
+cargo install bpf-linker --version 0.13.0 --locked
+cargo fetch --manifest-path ebpf/Cargo.toml --locked
+cargo fetch --locked
+```
+
+`bpf-linker 0.13.0` uses LLVM 23 by default; its installation needs a compatible
+LLVM development environment. The build script requires that exact linker
+version, validates the ELF64 BPF program, and stages `OUT_DIR/voir-ebpf.bpf.o`.
+Failed source builds do not fall back to a bundled object. With `ebpf/` absent,
+the same script validates `assets/voir-ebpf.bpf.o`; missing or invalid objects
+fail the Android build. Both packages remain unpublished. A release package
+must stage the freshly built object before packaging; no object is checked in.
 
 Host development checks:
 
@@ -30,6 +53,7 @@ cargo fmt --all -- --check
 cargo test --locked --offline
 cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
 python3 .cargo/test-adb-runner.py
+cargo fmt --manifest-path ebpf/Cargo.toml -- --check
 ```
 
 `cargo test` includes both default workspace members. After changing dependency
@@ -63,3 +87,8 @@ preserves arguments and exit status, and removes only its own files. Missing
 hardware/root, emulator targets, incomplete status, and suites with no executed
 tests fail. The runner is for libtest binaries; it does not run examples.
 Root execution does not establish BPF loading or attachment support.
+With the default feature, the native library suite loads the actual embedded
+probe, checks counter growth while attached, verifies that detach and Drop stop
+the counter, and checks descriptor cleanup after successful and failed attach.
+These tests require working BPF permissions and fail if loading or attachment
+fails. `--no-default-features` tests only the portable contracts.

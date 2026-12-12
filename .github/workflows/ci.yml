@@ -16,7 +16,9 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path ebpf/Cargo.toml -- --check
       - run: cargo test --locked --offline
+      - run: cargo test --no-default-features --locked --offline
       - run: cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
       - run: python3 .cargo/test-adb-runner.py
       - name: Decoder heap check

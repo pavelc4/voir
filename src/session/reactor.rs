@@ -21,6 +21,14 @@ use std::os::fd::AsFd;
     target_arch = "aarch64",
     target_endian = "little"
 ))]
+use std::num::NonZeroU64;
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
 use crate::{
     backend::capture::{Capture, Drain},
     error::{BackendError, Operation},
@@ -158,6 +166,20 @@ impl CapturePump {
         let report = self.capture.drain(budget, consume);
         self.pending = report.budget_exhausted;
         Ok(report)
+    }
+
+    pub(crate) fn try_drain(
+        &mut self,
+        budget: NonZeroUsize,
+        consume: impl FnMut(Result<Record, BackendError>),
+    ) -> Result<Drain, BackendError> {
+        self.poll_until(Some(Instant::now()), budget, consume)
+    }
+
+    pub(crate) fn take_bootstrap(
+        &mut self,
+    ) -> Result<(crate::engine::identity::snapshot::Snapshot, NonZeroU64), BackendError> {
+        self.capture.take_bootstrap()
     }
 
     pub(crate) fn stop(&mut self) -> Result<(), BackendError> {

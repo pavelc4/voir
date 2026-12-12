@@ -150,6 +150,19 @@ pub(crate) enum BackendFailure {
         )
     )]
     Missing(&'static str),
+    #[cfg_attr(
+        not(all(
+            feature = "ebpf",
+            target_os = "android",
+            target_arch = "aarch64",
+            target_endian = "little"
+        )),
+        expect(
+            dead_code,
+            reason = "A live session consumes its one bootstrap snapshot"
+        )
+    )]
+    MissingBootstrap,
     Epoch {
         expected: u64,
         actual: u64,
@@ -168,6 +181,7 @@ impl fmt::Display for BackendFailure {
                 "ring capacity {bytes} is incompatible with page size {page_size}"
             ),
             Self::Missing(name) => write!(formatter, "missing embedded object member {name}"),
+            Self::MissingBootstrap => formatter.write_str("capture has no bootstrap snapshot"),
             Self::Epoch { expected, actual } => write!(
                 formatter,
                 "record epoch {actual} does not match capture epoch {expected}"

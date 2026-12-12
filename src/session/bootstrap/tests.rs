@@ -44,7 +44,11 @@ impl Fixture {
     }
 
     fn process(&self) -> Result<Process, TargetFailure> {
-        Process::from_directory(File::open(&self.0).unwrap(), 42, 10_000_000)
+        Process::from_directory(
+            File::open(&self.0).unwrap(),
+            42,
+            NonZeroU64::new(10_000_000).unwrap(),
+        )
     }
 }
 
@@ -126,7 +130,7 @@ fn status_requires_one_positive_tgid() {
 fn birth_comparison_uses_the_complete_tick_window_and_checks_overflow() {
     let fixture = Fixture::new();
     let mut process = fixture.process().unwrap();
-    assert_eq!(tick_ns(100).unwrap(), 10_000_000);
+    assert_eq!(tick_ns(100).unwrap().get(), 10_000_000);
     for hz in [-1, 0, 3, 1_000_000_001] {
         assert!(tick_ns(hz).is_err());
     }
@@ -145,8 +149,6 @@ fn birth_comparison_uses_the_complete_tick_window_and_checks_overflow() {
     }
     process.start_ticks = u64::MAX;
     assert!(process.birth_window().is_err());
-    process.tick_ns = 0;
-    assert!(process.verify_birth(1).is_err());
 }
 
 #[test]
@@ -291,7 +293,7 @@ fn open_directory_does_not_follow_a_replacement_at_the_same_path() {
 #[test]
 fn current_process_opens_and_live_snapshot_has_the_leader() {
     let target = Target::process(i32::try_from(std::process::id()).unwrap()).unwrap();
-    let process = Process::open(target, 10_000_000).unwrap();
+    let process = Process::open(target, NonZeroU64::new(10_000_000).unwrap()).unwrap();
     process.verify().unwrap();
     let snapshot = process.snapshot(1024).unwrap();
     assert!(

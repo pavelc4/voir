@@ -81,6 +81,15 @@ impl History {
         })
     }
 
+    pub(crate) fn snapshot(&self, window: Range<u64>) -> Result<Vec<TaskInterval>, Error> {
+        let mut intervals = Vec::new();
+        intervals
+            .try_reserve_exact(self.intervals.len())
+            .map_err(Error::Allocation)?;
+        intervals.extend(self.iter(window));
+        Ok(intervals)
+    }
+
     pub(crate) fn reset(&mut self) {
         self.intervals.clear();
         self.since_ns = 0;

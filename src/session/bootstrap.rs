@@ -1,6 +1,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read},
+    num::NonZeroU64,
     os::fd::{AsRawFd, RawFd},
     path::PathBuf,
     time::Instant,
@@ -131,11 +132,11 @@ fn alive(stat: Stat) -> Result<Stat, TargetFailure> {
     Ok(stat)
 }
 
-pub(crate) fn tick_ns(ticks: i64) -> Result<u64, BackendError> {
+pub(crate) fn tick_ns(ticks: i64) -> Result<NonZeroU64, BackendError> {
     let hz = u64::try_from(ticks)
         .ok()
         .filter(|hz| *hz != 0 && 1_000_000_000_u64.is_multiple_of(*hz));
-    hz.map(|hz| 1_000_000_000 / hz)
+    hz.and_then(|hz| NonZeroU64::new(1_000_000_000 / hz))
         .ok_or_else(|| BackendError::new(Operation::ClockTicks, TargetFailure::ClockTicks(ticks)))
 }
 
@@ -143,11 +144,11 @@ pub(crate) struct Process {
     directory: File,
     pub(crate) pid: u32,
     start_ticks: u64,
-    tick_ns: u64,
+    tick_ns: NonZeroU64,
 }
 
 impl Process {
-    pub(crate) fn open(target: Target, tick_ns: u64) -> Result<Self, BackendError> {
+    pub(crate) fn open(target: Target, tick_ns: NonZeroU64) -> Result<Self, BackendError> {
         let pid = target.pid().unsigned_abs();
         let directory = File::open(format!("/proc/{pid}")).map_err(|error| {
             BackendError::new(Operation::OpenTarget, read_error(pid, "", error))
@@ -156,7 +157,11 @@ impl Process {
             .map_err(|error| BackendError::new(Operation::OpenTarget, error))
     }
 
-    fn from_directory(directory: File, pid: u32, tick_ns: u64) -> Result<Self, TargetFailure> {
+    fn from_directory(
+        directory: File,
+        pid: u32,
+        tick_ns: NonZeroU64,
+    ) -> Result<Self, TargetFailure> {
         let path = proc_path(directory.as_raw_fd());
         let before = alive(parse_stat(
             &read(path.join("stat"), pid, "stat", 4096)?,
@@ -178,11 +183,11 @@ impl Process {
     }
 
     pub(crate) fn birth_window(&self) -> Result<[u64; 2], TargetFailure> {
-        let min = self.start_ticks.checked_mul(self.tick_ns);
+        let min = self.start_ticks.checked_mul(self.tick_ns.get());
         let max = self
             .start_ticks
             .checked_add(1)
-            .and_then(|ticks| ticks.checked_mul(self.tick_ns));
+            .and_then(|ticks| ticks.checked_mul(self.tick_ns.get()));
         match (min, max) {
             (Some(min), Some(max)) if min < max => Ok([min, max]),
             _ => Err(invalid(self.pid, "starttime range")),
@@ -218,6 +223,22 @@ impl Process {
     pub(crate) fn verify(&self) -> Result<(), BackendError> {
         self.verify_inner()
             .map_err(|error| BackendError::new(Operation::VerifyTarget, error))
+    }
+
+    #[cfg_attr(
+        not(all(
+            feature = "ebpf",
+            target_os = "android",
+            target_arch = "aarch64",
+            target_endian = "little"
+        )),
+        expect(
+            dead_code,
+            reason = "Live capture uses the clock to reconcile bootstrap samples"
+        )
+    )]
+    pub(crate) const fn tick_ns(&self) -> NonZeroU64 {
+        self.tick_ns
     }
 
     pub(crate) fn snapshot(&self, max_threads: u32) -> Result<Snapshot, BackendError> {

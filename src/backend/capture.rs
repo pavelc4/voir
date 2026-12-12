@@ -210,6 +210,15 @@ impl Capture {
         self.target.verify()
     }
 
+    pub(crate) fn take_bootstrap(&mut self) -> Result<(Snapshot, NonZeroU64), BackendError> {
+        self.bootstrap
+            .take()
+            .map(|snapshot| (snapshot, self.target.tick_ns()))
+            .ok_or_else(|| {
+                BackendError::new(Operation::Bootstrap, BackendFailure::MissingBootstrap)
+            })
+    }
+
     fn activate(&mut self, epoch: NonZeroU64) -> Result<(), BackendError> {
         self.target.verify()?;
         self.state = State::Active;

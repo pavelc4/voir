@@ -83,6 +83,29 @@ fn ordered_records_on_each_cpu_finish_with_clean_health() {
 }
 
 #[test]
+fn retained_snapshot_clips_closed_intervals_and_ignores_out_of_range_windows() {
+    let mut stream = stream(2);
+    stream
+        .observe(fork(7, 1, 10, 0))
+        .expect("first record is valid");
+    stream
+        .observe(exit(7, 1, 20, 1))
+        .expect("second CPU sequence is valid");
+    stream
+        .finish(&health(7, &[(1, 1), (1, 1)]))
+        .expect("final health matches the records");
+    while stream.next().unwrap().is_some() {}
+
+    let clipped = stream.snapshot(0..15).unwrap();
+    assert_eq!(clipped.len(), 1);
+    assert_eq!(
+        (clipped[0].interval.start_ns, clipped[0].interval.end_ns),
+        (10, 15)
+    );
+    assert_eq!(stream.snapshot(20..30).unwrap(), []);
+}
+
+#[test]
 fn a_sequence_gap_invalidates_before_registry_processing() {
     let mut stream = stream(1);
     stream.observe(fork(7, 1, 10, 0)).unwrap();

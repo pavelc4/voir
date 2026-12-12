@@ -275,13 +275,17 @@ impl Stream {
 
     fn accept<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
         if result.is_err() {
-            self.continuity.phase = Phase::Invalidated;
-            self.registry.invalidate();
-            self.queue.reset();
-            self.history.reset();
-            self.bootstrap = None;
+            self.invalidate();
         }
         result
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.continuity.phase = Phase::Invalidated;
+        self.registry.invalidate();
+        self.queue.reset();
+        self.history.reset();
+        self.bootstrap = None;
     }
 
     /// Queue ingress may precede bootstrap; reduction must wait until samples have been installed.
@@ -409,6 +413,29 @@ impl Stream {
             return Err(Error::Invalidated);
         }
         Ok(&self.history)
+    }
+
+    /// Closed retained intervals only; omitted time is not established as idle.
+    pub(crate) fn snapshot(
+        &self,
+        window: std::ops::Range<u64>,
+    ) -> Result<Vec<TaskInterval>, Error> {
+        self.history()
+            .and_then(|history| history.snapshot(window).map_err(Error::History))
+    }
+
+    #[cfg(all(
+        feature = "ebpf",
+        target_os = "android",
+        target_arch = "aarch64",
+        target_endian = "little"
+    ))]
+    pub(crate) fn has_ready(&self) -> bool {
+        if self.continuity.phase == Phase::Finished {
+            self.queue.len() != 0
+        } else {
+            self.queue.has_ready()
+        }
     }
 
     /// The caller must stop and drain the old capture, then use fresh producer maps for this epoch.

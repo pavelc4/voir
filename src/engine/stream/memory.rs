@@ -6,7 +6,7 @@ fn continuity_and_registry_keep_reserved_memory_during_churn_and_invalidation() 
     let mut stream = stream(8);
     let mut final_health = health(7, &[(0, 0); 8]);
     let setup = dhat::HeapStats::get();
-    dhat::assert_eq!(setup.total_blocks, 4);
+    dhat::assert_eq!(setup.total_blocks, 5);
     let mut sequences = [0; 8];
     for generation in 0..10_000_u64 {
         let cpu = usize::try_from(generation % 8).unwrap();

@@ -130,6 +130,7 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
     }
     continuity.finish(&health).unwrap();
     check_reordering(&records, &health);
+    check_history(&records, &health);
     assert_lifetime(&records, tid, ticks);
     for expected in [WakeKind::Wakeup, WakeKind::WakeupNew, WakeKind::Waking] {
         assert!(
@@ -156,6 +157,61 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
     assert_eq!(descriptors()?, baseline);
     assert_eq!(ring_mappings()?, mappings);
     Ok(())
+}
+
+fn check_history(records: &[Record], health: &Health) {
+    use crate::engine::stream::Stream;
+
+    let mut stream = Stream::new(
+        std::process::id().try_into().unwrap(),
+        health.epoch,
+        128.try_into().unwrap(),
+        health.per_cpu.len().try_into().unwrap(),
+        records.len().try_into().unwrap(),
+        (records.len() * 2).try_into().unwrap(),
+        NonZeroU64::MAX,
+    )
+    .unwrap();
+    for cpu in (0..health.per_cpu.len()).rev() {
+        for &record in records
+            .iter()
+            .filter(|record| usize::try_from(record.meta.cpu) == Ok(cpu))
+        {
+            stream.observe(record).unwrap();
+        }
+    }
+    stream.finish(health).unwrap();
+    let mut expected = Vec::new();
+    while let Some(output) = stream.next().unwrap() {
+        expected.extend(output.into_iter().flatten());
+    }
+    assert_ne!(expected, []);
+    assert!(expected.iter().all(|entry| !entry.interval.provisional));
+    assert!(
+        stream
+            .history()
+            .unwrap()
+            .iter(0..u64::MAX)
+            .eq(expected.iter().copied())
+    );
+    for entry in &expected {
+        let same_task: Vec<_> = expected
+            .iter()
+            .filter(|other| other.key == entry.key)
+            .collect();
+        assert!(
+            same_task
+                .windows(2)
+                .all(|pair| pair[0].interval.end_ns <= pair[1].interval.start_ns)
+        );
+    }
+    let intervals = expected.len();
+    stream.restart().unwrap();
+    assert_eq!(stream.history().unwrap().iter(0..u64::MAX).count(), 0);
+    println!(
+        "history replay: records={}, intervals={intervals}, nonoverlap=ok, final_health=ok, restart=empty",
+        records.len()
+    );
 }
 
 fn check_reordering(records: &[Record], health: &Health) {
@@ -203,6 +259,8 @@ fn check_reordering(records: &[Record], health: &Health) {
             128.try_into().unwrap(),
             health.per_cpu.len().try_into().unwrap(),
             1.try_into().unwrap(),
+            32.try_into().unwrap(),
+            100.try_into().unwrap(),
         )
         .unwrap()
     };

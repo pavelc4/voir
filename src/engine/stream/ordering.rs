@@ -135,6 +135,8 @@ fn capacity_failure_discards_the_entire_epoch_without_eviction() {
         8.try_into().unwrap(),
         1.try_into().unwrap(),
         1.try_into().unwrap(),
+        32.try_into().unwrap(),
+        100.try_into().unwrap(),
     )
     .unwrap();
     stream.observe(fork(7, 1, 10, 0)).unwrap();

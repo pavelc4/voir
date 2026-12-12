@@ -11,6 +11,7 @@ use voir_wire::{
 use crate::observation::{Meta, Record, health::Health};
 
 use super::{
+    history::{self, History},
     identity::{
         BirthSample, TaskInterval,
         registry::{self, Registry},
@@ -72,6 +73,7 @@ pub(crate) enum Error {
     },
     Registry(registry::Error),
     Reorder(reorder::Error),
+    History(history::Error),
     Pending {
         count: usize,
     },
@@ -244,6 +246,7 @@ pub(crate) struct Stream {
     continuity: Continuity,
     queue: Queue,
     registry: Registry,
+    history: History,
 }
 
 impl Stream {
@@ -253,6 +256,8 @@ impl Stream {
         thread_limit: NonZeroUsize,
         cpus: NonZeroUsize,
         record_limit: NonZeroUsize,
+        interval_limit: NonZeroUsize,
+        retention_ns: NonZeroU64,
     ) -> Result<Self, Error> {
         Ok(Self {
             process,
@@ -260,6 +265,7 @@ impl Stream {
             continuity: Continuity::new(epoch, cpus)?,
             queue: Queue::new(record_limit).map_err(Error::Reorder)?,
             registry: Registry::new(process, epoch, thread_limit).map_err(Error::Registry)?,
+            history: History::new(interval_limit, retention_ns).map_err(Error::History)?,
         })
     }
 
@@ -268,6 +274,7 @@ impl Stream {
             self.continuity.phase = Phase::Invalidated;
             self.registry.invalidate();
             self.queue.reset();
+            self.history.reset();
         }
         result
     }
@@ -301,7 +308,9 @@ impl Stream {
             .continuity
             .open()
             .and_then(|()| self.queue.advance(before_ns).map_err(Error::Reorder));
-        self.accept(result)
+        self.accept(result)?;
+        self.history.expire(before_ns);
+        Ok(())
     }
 
     /// One record per call bounds work; None leaves records at or beyond the watermark pending.
@@ -312,7 +321,13 @@ impl Stream {
             Phase::Invalidated => return Err(Error::Invalidated),
         };
         let result = record
-            .map(|record| self.registry.observe(record).map_err(Error::Registry))
+            .map(|record| {
+                let output = self.registry.observe(record).map_err(Error::Registry)?;
+                self.history
+                    .retain(record.meta.ktime_ns, output)
+                    .map_err(Error::History)?;
+                Ok(output)
+            })
             .transpose();
         self.accept(result)
     }
@@ -326,6 +341,14 @@ impl Stream {
     /// Only the reduced prefix is visible; open-interval queries remain provisional.
     pub(crate) fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    /// Closed intervals from the reduced prefix only; open state remains in the Registry.
+    pub(crate) fn history(&self) -> Result<&History, Error> {
+        if self.continuity.phase == Phase::Invalidated {
+            return Err(Error::Invalidated);
+        }
+        Ok(&self.history)
     }
 
     /// The caller must stop and drain the old capture, then use fresh producer maps for this epoch.
@@ -347,6 +370,7 @@ impl Stream {
             Registry::new(self.process, epoch, self.thread_limit).map_err(Error::Registry)?;
         self.registry = registry;
         self.queue.reset();
+        self.history.reset();
         self.continuity.last.fill((0, 0));
         self.continuity.epoch = epoch;
         self.continuity.phase = Phase::Open;
@@ -359,6 +383,9 @@ mod tests;
 
 #[cfg(test)]
 mod ordering;
+
+#[cfg(test)]
+mod retention;
 
 #[cfg(all(test, voir_dhat, not(target_os = "android")))]
 mod memory;

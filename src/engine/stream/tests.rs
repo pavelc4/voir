@@ -64,6 +64,8 @@ pub(super) fn stream(cpus: usize) -> Stream {
         8.try_into().unwrap(),
         cpus.try_into().unwrap(),
         8.try_into().unwrap(),
+        32.try_into().unwrap(),
+        100.try_into().unwrap(),
     )
     .unwrap()
 }

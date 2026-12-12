@@ -269,6 +269,10 @@ impl Capture {
         failed.map_or(Ok(()), Err)
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        matches!(self.state, State::Stopped | State::Drained)
+    }
+
     pub(crate) fn drain(
         &mut self,
         budget: NonZeroUsize,

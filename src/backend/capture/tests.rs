@@ -3,8 +3,15 @@ use crate::backend::probe_tests::{
     assert_lifetime, check_accounting, descriptors, ring_mappings, workload,
 };
 use crate::observation::{Event, WakeKind};
-use std::{error::Error, os::fd::AsRawFd, thread, time::Duration};
+use std::{
+    error::Error,
+    os::fd::AsRawFd,
+    thread,
+    time::{Duration, Instant},
+};
 use voir_wire::STAT_COUNT;
+
+use crate::session::CapturePump;
 
 mod reconciliation;
 mod resources;
@@ -161,6 +168,98 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
         records.len()
     );
     drop(capture);
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn reactor_drains_pending_capture_records_without_a_second_readiness_edge()
+-> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let capture = Capture::open(&config()?, epoch())?;
+    let mut pump = CapturePump::new(capture)?;
+    for _ in 0..8 {
+        thread::spawn(workload).join().unwrap();
+    }
+
+    let mut records = Vec::new();
+    let budget = NonZeroUsize::new(1).unwrap();
+    let first = pump.poll_until(
+        Some(Instant::now() + Duration::from_secs(2)),
+        budget,
+        |record| records.push(record),
+    )?;
+    assert_eq!(first.consumed, 1);
+    assert!(first.budget_exhausted);
+
+    let next = pump.poll_until(Some(Instant::now()), budget, |record| records.push(record))?;
+    assert_eq!(next.consumed, 1);
+    let mut pending_drained = false;
+    for _ in 0..4096 {
+        if !pump
+            .poll_until(
+                Some(Instant::now()),
+                NonZeroUsize::new(7).unwrap(),
+                |record| {
+                    records.push(record);
+                },
+            )?
+            .budget_exhausted
+        {
+            pending_drained = true;
+            break;
+        }
+    }
+    assert!(pending_drained);
+    assert!(records.len() > 1);
+
+    pump.stop()?;
+    let mut drained = false;
+    for _ in 0..4096 {
+        if !pump
+            .poll_until(
+                Some(Instant::now()),
+                NonZeroUsize::new(7).unwrap(),
+                |record| {
+                    records.push(record);
+                },
+            )?
+            .budget_exhausted
+        {
+            drained = true;
+            break;
+        }
+    }
+    assert!(drained);
+    assert!(pump.health()?.finalized);
+    let records = records.into_iter().collect::<Result<Vec<_>, _>>()?;
+    assert!(records.len() > 1);
+    pump.close()?;
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    Ok(())
+}
+
+#[test]
+fn reactor_drop_cleans_up_a_registered_capture_after_an_idle_deadline() -> Result<(), Box<dyn Error>>
+{
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let capture = Capture::prepared(&config()?, epoch())?;
+    let mut pump = CapturePump::new(capture)?;
+    let started = Instant::now();
+    assert_eq!(
+        pump.poll_until(
+            Some(started + Duration::from_millis(40)),
+            NonZeroUsize::MIN,
+            |_| panic!("inactive capture delivered data"),
+        )?,
+        Drain::default()
+    );
+    assert!(started.elapsed() >= Duration::from_millis(30));
+    drop(pump);
     assert_eq!(descriptors()?, baseline);
     assert_eq!(ring_mappings()?, mappings);
     Ok(())

@@ -86,6 +86,14 @@ pub enum Operation {
     Detach(&'static str),
     /// Open the userspace ring mapping.
     Ring,
+    /// Create the readiness reactor.
+    CreateReactor,
+    /// Register the capture ring for readiness.
+    RegisterRing,
+    /// Wait for capture ring readiness.
+    PollRing,
+    /// Deregister the capture ring from the readiness reactor.
+    DeregisterRing,
     /// Read a named health map.
     Health(&'static str),
     /// Validate a delivered record.

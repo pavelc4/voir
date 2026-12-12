@@ -15,6 +15,15 @@ mod config;
 mod reactor;
 mod target;
 
+#[cfg(all(
+    test,
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+pub(crate) use reactor::CapturePump;
+
 #[cfg(any(
     all(test, any(target_os = "linux", target_os = "android")),
     all(

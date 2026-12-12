@@ -7,6 +7,34 @@ use std::{
 
 use mio::{Events, Interest, Poll, Token, unix::SourceFd};
 
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+use std::os::fd::AsFd;
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+use crate::{
+    backend::capture::{Capture, Drain},
+    error::{BackendError, Operation},
+    observation::Record,
+};
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+const CAPTURE_TOKEN: Token = Token(0);
+
 fn wait_until(
     deadline: Option<Instant>,
     mut poll: impl FnMut(Option<std::time::Duration>) -> io::Result<()>,
@@ -54,6 +82,126 @@ impl Reactor {
             self.poll.poll(&mut self.events, timeout)
         })?;
         Ok(&self.events)
+    }
+}
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+pub(crate) struct CapturePump {
+    reactor: Reactor,
+    capture: Capture,
+    pending: bool,
+    state: PumpState,
+}
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PumpState {
+    Active,
+    Stopped,
+    Closed,
+}
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+impl CapturePump {
+    pub(crate) fn new(mut capture: Capture) -> Result<Self, BackendError> {
+        let reactor = match Reactor::new(NonZeroUsize::MIN) {
+            Ok(reactor) => reactor,
+            Err(error) => {
+                let _ = capture.stop();
+                return Err(BackendError::new(Operation::CreateReactor, error));
+            }
+        };
+        if let Err(error) = reactor.register(capture.as_fd(), CAPTURE_TOKEN) {
+            let _ = capture.stop();
+            return Err(BackendError::new(Operation::RegisterRing, error));
+        }
+        Ok(Self {
+            reactor,
+            capture,
+            pending: false,
+            state: PumpState::Active,
+        })
+    }
+
+    pub(crate) fn poll_until(
+        &mut self,
+        deadline: Option<Instant>,
+        budget: NonZeroUsize,
+        consume: impl FnMut(Result<Record, BackendError>),
+    ) -> Result<Drain, BackendError> {
+        if !self.pending && self.state == PumpState::Active {
+            let ready = self
+                .reactor
+                .poll_until(deadline)
+                .map_err(|error| BackendError::new(Operation::PollRing, error))?
+                .iter()
+                .any(|event| event.token() == CAPTURE_TOKEN);
+            if !ready {
+                return Ok(Drain::default());
+            }
+        }
+        let report = self.capture.drain(budget, consume);
+        self.pending = report.budget_exhausted;
+        Ok(report)
+    }
+
+    pub(crate) fn stop(&mut self) -> Result<(), BackendError> {
+        if self.state == PumpState::Stopped {
+            return Ok(());
+        }
+        let result = self.capture.stop();
+        if self.capture.is_stopped() {
+            self.state = PumpState::Stopped;
+        }
+        result
+    }
+
+    pub(crate) fn health(&self) -> Result<crate::observation::health::Health, BackendError> {
+        self.capture.health()
+    }
+
+    pub(crate) fn close(mut self) -> Result<(), BackendError> {
+        self.close_inner()
+    }
+
+    fn close_inner(&mut self) -> Result<(), BackendError> {
+        if self.state == PumpState::Closed {
+            return Ok(());
+        }
+        let stop = self.stop();
+        let deregister = self
+            .reactor
+            .deregister(self.capture.as_fd())
+            .map_err(|error| BackendError::new(Operation::DeregisterRing, error));
+        self.state = PumpState::Closed;
+        stop.and(deregister)
+    }
+}
+
+#[cfg(all(
+    feature = "ebpf",
+    target_os = "android",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+impl Drop for CapturePump {
+    fn drop(&mut self) {
+        let _ = self.close_inner();
     }
 }
 

@@ -46,10 +46,10 @@ impl TaskKey {
     }
 }
 
-/// A closed scheduler interval emitted from ordered, validated capture records.
+/// A scheduler interval emitted from ordered, validated capture records or a snapshot query.
 ///
 /// Intervals are partial observations. Missing time does not establish idle state
-/// or complete coverage. Snapshot queries return retained closed intervals only.
+/// or complete coverage. Snapshot intervals may be provisional while the state is open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TaskInterval {
     pub(crate) key: TaskKey,
@@ -79,5 +79,11 @@ impl TaskInterval {
     #[must_use]
     pub const fn state(&self) -> SchedulerState {
         self.interval.state
+    }
+
+    /// Returns whether a snapshot clipped this interval from an active open state.
+    #[must_use]
+    pub const fn is_provisional(&self) -> bool {
+        self.interval.provisional
     }
 }

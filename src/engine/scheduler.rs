@@ -199,6 +199,7 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Query the active state at a historical read boundary without changing the reducer.
     pub(crate) fn open_interval(&self, end_ns: u64) -> Result<Option<Interval>, Error> {
         if self.invalidated {
             return Err(Error::Invalidated);

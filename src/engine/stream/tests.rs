@@ -106,6 +106,56 @@ fn retained_snapshot_clips_closed_intervals_and_ignores_out_of_range_windows() {
 }
 
 #[test]
+fn snapshot_keeps_unknown_coverage_and_clips_provisional_open_intervals() {
+    let mut stream = stream(2);
+    stream.observe(fork(7, 1, 10, 0)).unwrap();
+    stream.observe(exit(7, 1, 20, 1)).unwrap();
+    stream.advance(30).unwrap();
+
+    assert!(stream.next().unwrap().is_some());
+    assert_eq!(stream.snapshot(12..15).unwrap(), []);
+    assert!(stream.next().unwrap().is_some());
+    assert!(stream.next().unwrap().is_none());
+
+    let clipped = stream.snapshot(12..15).unwrap();
+    assert_eq!(clipped.len(), 1);
+    assert_eq!((clipped[0].start_ns(), clipped[0].end_ns()), (12, 15));
+    assert!(!clipped[0].is_provisional());
+    assert_eq!(clipped[0].state(), crate::SchedulerState::Unknown);
+
+    let bounded = stream.snapshot(5..100).unwrap();
+    let open = bounded
+        .iter()
+        .find(|interval| interval.is_provisional())
+        .expect("active task state remains available provisionally");
+    assert_eq!((open.start_ns(), open.end_ns()), (10, 30));
+}
+
+#[test]
+fn snapshot_omits_open_intervals_while_finalized_records_are_pending() {
+    let mut stream = stream(2);
+    stream.observe(fork(7, 1, 10, 0)).unwrap();
+    stream.observe(exit(7, 1, 20, 1)).unwrap();
+    stream.advance(15).unwrap();
+    assert!(stream.next().unwrap().is_some());
+    stream.finish(&health(7, &[(1, 1), (1, 1)])).unwrap();
+
+    assert_eq!(stream.snapshot(10..25).unwrap(), []);
+    assert!(stream.next().unwrap().is_some());
+    assert!(stream.next().unwrap().is_none());
+
+    let snapshot = stream.snapshot(10..25).unwrap();
+    assert_eq!(snapshot.len(), 2);
+    assert_eq!(
+        snapshot
+            .iter()
+            .filter(|interval| interval.is_provisional())
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn a_sequence_gap_invalidates_before_registry_processing() {
     let mut stream = stream(1);
     stream.observe(fork(7, 1, 10, 0)).unwrap();

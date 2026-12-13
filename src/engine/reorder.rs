@@ -82,12 +82,6 @@ impl Queue {
         self.records.len()
     }
 
-    #[cfg(all(
-        feature = "ebpf",
-        target_os = "android",
-        target_arch = "aarch64",
-        target_endian = "little"
-    ))]
     pub(crate) fn has_ready(&self) -> bool {
         self.before_ns.is_some_and(|before_ns| {
             self.records

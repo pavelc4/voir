@@ -178,7 +178,14 @@ fn consumer_can_open_stop_drain_query_and_close_a_session() -> Result<(), Box<dy
     assert!(finalized);
     assert_ne!(intervals, []);
     let snapshot = session.snapshot(0..u64::MAX)?;
-    assert_eq!(snapshot, intervals);
+    assert_eq!(
+        snapshot
+            .iter()
+            .filter(|interval| !interval.is_provisional())
+            .copied()
+            .collect::<Vec<_>>(),
+        intervals
+    );
     for interval in snapshot {
         let key = interval.key();
         assert_ne!(key.session_epoch(), 0);

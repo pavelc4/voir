@@ -267,6 +267,10 @@ impl Registry {
             .open_interval(end_ns)
             .map_err(|source| Error::Thread { tid, source })
     }
+
+    pub(crate) fn last_ns(&self) -> Option<u64> {
+        self.last_ns
+    }
 }
 
 #[cfg(test)]

@@ -250,6 +250,7 @@ pub(crate) struct Stream {
     registry: Registry,
     history: History,
     bootstrap: Option<Bootstrap>,
+    watermark_ns: Option<u64>,
 }
 
 impl Stream {
@@ -270,6 +271,7 @@ impl Stream {
             registry: Registry::new(process, epoch, thread_limit).map_err(Error::Registry)?,
             history: History::new(interval_limit, retention_ns).map_err(Error::History)?,
             bootstrap: None,
+            watermark_ns: None,
         })
     }
 
@@ -373,6 +375,7 @@ impl Stream {
             .open()
             .and_then(|()| self.queue.advance(before_ns).map_err(Error::Reorder));
         self.accept(result)?;
+        self.watermark_ns = Some(before_ns);
         self.history.expire(before_ns);
         Ok(())
     }
@@ -386,9 +389,10 @@ impl Stream {
         };
         let result = record
             .map(|record| {
+                let time_ns = record.meta.ktime_ns;
                 let output = self.registry.observe(record).map_err(Error::Registry)?;
                 self.history
-                    .retain(record.meta.ktime_ns, output)
+                    .retain(time_ns, output)
                     .map_err(Error::History)?;
                 Ok(output)
             })
@@ -415,21 +419,71 @@ impl Stream {
         Ok(&self.history)
     }
 
-    /// Closed retained intervals only; omitted time is not established as idle.
+    /// Returns retained closed intervals and active intervals clipped to a read boundary.
+    ///
+    /// Open intervals are provisional; missing intervals and
+    /// [`crate::SchedulerState::Unknown`] do not establish idle time or complete
+    /// coverage. The read boundary is limited to the latest caller watermark or
+    /// reduced event time. Open intervals are omitted while ordered records remain
+    /// pending or the requested boundary precedes the latest reduced event.
     pub(crate) fn snapshot(
         &self,
         window: std::ops::Range<u64>,
     ) -> Result<Vec<TaskInterval>, Error> {
-        self.history()
-            .and_then(|history| history.snapshot(window).map_err(Error::History))
+        let history = self.history()?;
+        let retained_from_ns = history.since_ns();
+        let mut intervals = history.snapshot(window.clone()).map_err(Error::History)?;
+        if self.has_ready() {
+            return Ok(intervals);
+        }
+        let Some(end_ns) = self
+            .watermark_ns
+            .into_iter()
+            .chain(self.registry.last_ns())
+            .max()
+            .map(|end_ns| end_ns.min(window.end))
+        else {
+            return Ok(intervals);
+        };
+        if self
+            .registry
+            .last_ns()
+            .is_some_and(|last_ns| end_ns < last_ns)
+        {
+            return Ok(intervals);
+        }
+        let open_window = window.start.max(retained_from_ns)..end_ns;
+        if open_window.start >= open_window.end {
+            return Ok(intervals);
+        }
+
+        let active_count = self
+            .registry
+            .entries()
+            .map_err(Error::Registry)?
+            .filter(|entry| matches!(entry.status, registry::Status::Active { .. }))
+            .count();
+        intervals
+            .try_reserve(active_count)
+            .map_err(|error| Error::History(history::Error::Allocation(error)))?;
+        for entry in self.registry.entries().map_err(Error::Registry)? {
+            if !matches!(entry.status, registry::Status::Active { .. }) {
+                continue;
+            }
+            let Some(open) = self
+                .registry
+                .open_interval(entry.tid, end_ns)
+                .map_err(Error::Registry)?
+            else {
+                continue;
+            };
+            if let Some(interval) = open.interval.clip(open_window.clone()) {
+                intervals.push(TaskInterval { interval, ..open });
+            }
+        }
+        Ok(intervals)
     }
 
-    #[cfg(all(
-        feature = "ebpf",
-        target_os = "android",
-        target_arch = "aarch64",
-        target_endian = "little"
-    ))]
     pub(crate) fn has_ready(&self) -> bool {
         if self.continuity.phase == Phase::Finished {
             self.queue.len() != 0
@@ -459,6 +513,7 @@ impl Stream {
         self.queue.reset();
         self.history.reset();
         self.bootstrap = None;
+        self.watermark_ns = None;
         self.continuity.last.fill((0, 0));
         self.continuity.epoch = epoch;
         self.continuity.phase = Phase::Open;

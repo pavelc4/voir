@@ -181,9 +181,15 @@ impl Session {
         })
     }
 
-    /// Queries retained closed intervals clipped to a kernel-monotonic range.
+    /// Queries retained intervals clipped to a kernel-monotonic range.
     ///
-    /// Omitted time is not evidence of idle state or complete coverage.
+    /// The exclusive range end is the requested read boundary. Output does not
+    /// advance past the latest caller watermark or reduced event time.
+    /// Active intervals are clipped to the latest caller watermark or reduced
+    /// event time and marked provisional. Omitted time and
+    /// [`crate::SchedulerState::Unknown`] are not evidence of idle state or
+    /// complete coverage. Open intervals are omitted while ordered records remain
+    /// pending or the requested boundary precedes the latest reduced event.
     ///
     /// # Errors
     ///

@@ -12,6 +12,7 @@ use crate::observation::{
     Meta, Record,
     health::{Health, RejectedWakeups},
 };
+use crate::{Integrity, Quality};
 
 use super::{
     history::{self, History},
@@ -22,6 +23,10 @@ use super::{
     },
     reorder::{self, Queue},
 };
+
+/// Initial cross-CPU reorder allowance for live polling, in monotonic nanoseconds.
+pub(crate) const REORDER_NS: u64 = 200_000;
+type Reduction = (Record, [Option<TaskInterval>; 2]);
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -401,8 +406,30 @@ impl Stream {
         Ok(())
     }
 
-    /// One record per call bounds work; None leaves records at or beyond the watermark pending.
+    pub(crate) fn after_drain(&mut self, before_ns: u64, exhausted: bool) -> Result<(), Error> {
+        // An unread ring record can still precede every record in the timestamp queue.
+        if exhausted
+            && self
+                .watermark_ns
+                .is_none_or(|previous| previous <= before_ns)
+        {
+            return Ok(());
+        }
+        self.advance(before_ns)
+    }
+
+    pub(crate) fn release_in(&self, now_ns: u64) -> Option<u64> {
+        self.queue
+            .oldest_ns()
+            .map(|time| time.saturating_add(REORDER_NS + 1).saturating_sub(now_ns))
+    }
+
     pub(crate) fn next(&mut self) -> Result<Option<[Option<TaskInterval>; 2]>, Error> {
+        Ok(self.next_event()?.map(|(_, intervals)| intervals))
+    }
+
+    /// One record per call bounds work; None leaves records at or beyond the watermark pending.
+    pub(crate) fn next_event(&mut self) -> Result<Option<Reduction>, Error> {
         let record = match self.continuity.phase {
             Phase::Open => self.queue.pop_ready(),
             Phase::Finished => self.queue.pop(),
@@ -415,7 +442,7 @@ impl Stream {
                 self.history
                     .retain(time_ns, output)
                     .map_err(Error::History)?;
-                Ok(output)
+                Ok((record, output))
             })
             .transpose();
         self.accept(result)
@@ -503,6 +530,47 @@ impl Stream {
             }
         }
         Ok(intervals)
+    }
+
+    pub(crate) fn quality(&self, health: &Health, stopped: bool) -> Quality {
+        let sum = |index: usize| {
+            health
+                .per_cpu
+                .iter()
+                .fold(0u64, |total, cpu| total.saturating_add(cpu.counters[index]))
+        };
+        let rejected_reentry = health
+            .per_cpu
+            .iter()
+            .flat_map(|cpu| cpu.rejected_reentry)
+            .fold(0u64, u64::saturating_add);
+        let unresolved_samples = self.registry.entries().map_or(0, |entries| {
+            entries
+                .filter(|entry| entry.sample.is_some() && entry.sampled_incarnation.is_none())
+                .count()
+        });
+        let integrity = match self.continuity.phase {
+            Phase::Invalidated => Integrity::Invalid,
+            Phase::Finished if self.queue.len() == 0 => Integrity::Finalized,
+            Phase::Finished => Integrity::Draining,
+            Phase::Open if stopped => Integrity::Draining,
+            Phase::Open => Integrity::Live,
+        };
+        Quality {
+            integrity,
+            attempted: sum(STAT_ATTEMPTED),
+            submitted: sum(STAT_SUBMITTED),
+            ring_losses: sum(STAT_RESERVATION_FAILED),
+            read_failures: sum(STAT_READ_FAILED),
+            map_failures: sum(STAT_MAP_FAILED),
+            invalid_fields: sum(STAT_INVALID_FIELDS),
+            identity_failures: sum(STAT_IDENTITY_FAILED).saturating_add(health.identity_errors),
+            decoder_errors: health.decoder_errors,
+            rejected_reentry,
+            pending_records: self.queue.len(),
+            unresolved_samples,
+            vanished: self.bootstrap.map_or(0, |b| b.vanished),
+        }
     }
 
     pub(crate) fn has_ready(&self) -> bool {

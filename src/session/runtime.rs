@@ -7,14 +7,14 @@ use std::{
 };
 
 use crate::{
-    SessionConfig,
+    Event, Quality, SessionConfig, Snapshot,
     backend::capture::{Capture, Drain},
     engine::{
         identity::{TaskInterval, snapshot::Bootstrap},
         stream::{self, Stream},
     },
-    error::BackendError,
-    session::reactor::CapturePump,
+    error::{BackendError, Operation},
+    session::{bootstrap::monotonic_ns, reactor::CapturePump},
 };
 
 #[derive(Debug)]
@@ -83,6 +83,7 @@ impl std::error::Error for Error {
 #[derive(Debug)]
 pub(crate) struct Turn {
     pub(crate) capture: Drain,
+    pub(crate) events: Vec<Event>,
     pub(crate) intervals: Vec<TaskInterval>,
     pub(crate) finalized: bool,
     pub(crate) stream_pending: bool,
@@ -93,6 +94,15 @@ pub(crate) struct SessionCore {
     stream: Stream,
     stopped: bool,
     finished: bool,
+    verify_at: Instant,
+    stopped_at_ns: Option<u64>,
+}
+
+const VERIFY_INTERVAL: Duration = Duration::from_secs(1);
+
+fn clock() -> Result<u64, Error> {
+    monotonic_ns()
+        .map_err(|error| Error::Backend(BackendError::new(Operation::MonotonicClock, error)))
 }
 
 impl SessionCore {
@@ -129,10 +139,15 @@ impl SessionCore {
             stream,
             stopped: false,
             finished: false,
+            verify_at: Instant::now() + VERIFY_INTERVAL,
+            stopped_at_ns: None,
         })
     }
 
     pub(crate) fn stop(&mut self) -> Result<(), Error> {
+        if !self.stopped {
+            self.stopped_at_ns = Some(clock()?);
+        }
         self.stopped = true;
         self.pump.stop().map_err(Error::Backend)
     }
@@ -143,7 +158,7 @@ impl SessionCore {
         before_ns: u64,
         budget: NonZeroUsize,
     ) -> Result<Turn, Error> {
-        self.drain_until(Instant::now(), before_ns, budget)
+        self.drain_until(Instant::now(), Some(before_ns), budget)
     }
 
     pub(crate) fn poll(
@@ -160,45 +175,70 @@ impl SessionCore {
         } else {
             deadline
         };
-        self.drain_until(deadline, before_ns, budget)
+        self.drain_until(deadline, Some(before_ns), budget)
+    }
+
+    pub(crate) fn poll_live(
+        &mut self,
+        timeout: Duration,
+        budget: NonZeroUsize,
+    ) -> Result<Turn, Error> {
+        let now = Instant::now();
+        let mut deadline = now.checked_add(timeout).ok_or(Error::InvalidTimeout)?;
+        if !self.stopped {
+            deadline = deadline.min(self.verify_at);
+            if let Some(delay) = self.stream.release_in(clock()?) {
+                deadline = deadline.min(
+                    now.checked_add(Duration::from_nanos(delay))
+                        .unwrap_or(deadline),
+                );
+            }
+        }
+        self.drain_until(deadline, None, budget)
     }
 
     fn drain_until(
         &mut self,
         deadline: Instant,
-        before_ns: u64,
+        before_ns: Option<u64>,
         budget: NonZeroUsize,
     ) -> Result<Turn, Error> {
         let output_limit = budget.get().checked_mul(2).ok_or(Error::OutputCapacity {
             budget: budget.get(),
         })?;
+        let mut events = Vec::new();
+        events
+            .try_reserve_exact(budget.get())
+            .map_err(Error::OutputAllocation)?;
         let mut intervals = Vec::new();
         intervals
             .try_reserve_exact(output_limit)
             .map_err(Error::OutputAllocation)?;
 
+        if let Err(error) = self.pump.wait(Some(deadline)) {
+            self.stream.invalidate();
+            return Err(Error::Backend(error));
+        }
+        // Sample before the ring read. Preemption after an empty read can otherwise
+        // advance past records that arrived while this thread was descheduled.
+        let watermark = match before_ns.or(self.stopped_at_ns) {
+            Some(ns) => ns,
+            None => clock()?.saturating_sub(stream::REORDER_NS),
+        };
         let stream = &mut self.stream;
         let mut capture_error = None;
         let mut stream_error = None;
-        let capture = match self
-            .pump
-            .poll_until(Some(deadline), budget, |record| match record {
-                Ok(record) if stream_error.is_none() => {
-                    if let Err(error) = stream.observe(record) {
-                        stream_error = Some(error);
-                    }
+        let capture = self.pump.drain(budget, |record| match record {
+            Ok(record) if stream_error.is_none() => {
+                if let Err(error) = stream.observe(record) {
+                    stream_error = Some(error);
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    capture_error.get_or_insert(error);
-                }
-            }) {
-            Ok(capture) => capture,
-            Err(error) => {
-                stream.invalidate();
-                return Err(Error::Backend(error));
             }
-        };
+            Ok(_) => {}
+            Err(error) => {
+                capture_error.get_or_insert(error);
+            }
+        });
         if let Some(error) = capture_error {
             stream.invalidate();
             return Err(Error::Backend(error));
@@ -207,11 +247,16 @@ impl SessionCore {
             return Err(Error::Stream(error));
         }
 
-        if !self.finished {
-            if let Err(error) = stream.advance(before_ns) {
-                return Err(Error::Stream(error));
+        if !self.stopped && Instant::now() >= self.verify_at {
+            if let Err(error) = self.pump.verify_target() {
+                stream.invalidate();
+                return Err(Error::Backend(error));
             }
-            if self.stopped {
+            self.verify_at = Instant::now() + VERIFY_INTERVAL;
+        }
+        if !self.finished {
+            stream.after_drain(watermark, capture.budget_exhausted)?;
+            if self.stopped && !capture.budget_exhausted {
                 let health = match self.pump.health() {
                     Ok(health) => health,
                     Err(error) => {
@@ -229,14 +274,16 @@ impl SessionCore {
         }
 
         for _ in 0..budget.get() {
-            let Some(output) = stream.next()? else {
+            let Some((record, output)) = stream.next_event()? else {
                 break;
             };
+            events.push(record);
             intervals.extend(output.into_iter().flatten());
         }
 
         Ok(Turn {
             capture,
+            events,
             intervals,
             finalized: self.finished,
             stream_pending: stream.has_ready(),
@@ -249,6 +296,19 @@ impl SessionCore {
 
     pub(crate) fn snapshot(&self, window: Range<u64>) -> Result<Vec<TaskInterval>, Error> {
         self.stream.snapshot(window).map_err(Error::Stream)
+    }
+
+    pub(crate) fn quality(&self) -> Result<Quality, Error> {
+        Ok(self.stream.quality(&self.pump.health()?, self.stopped))
+    }
+
+    pub(crate) fn snapshot_with_quality(&self, window: Range<u64>) -> Result<Snapshot, Error> {
+        Ok(Snapshot {
+            intervals: self.snapshot(window.clone())?,
+            retained_from_ns: self.stream.history()?.since_ns(),
+            window,
+            quality: self.quality()?,
+        })
     }
 
     pub(crate) fn close(self) -> Result<(), Error> {

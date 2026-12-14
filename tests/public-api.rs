@@ -18,7 +18,9 @@ use std::num::NonZeroUsize;
     target_arch = "aarch64",
     target_endian = "little"
 ))]
-use voir::{SchedulerState, Session};
+use voir::{
+    Event, EventKind, Integrity, Quality, SchedulerState, Session, Snapshot, TaskIdentity, WakeKind,
+};
 
 #[test]
 fn consumer_can_inspect_scheduler_support_and_its_check_scope() {
@@ -163,11 +165,14 @@ fn consumer_can_open_stop_drain_query_and_close_a_session() -> Result<(), Box<dy
     session.stop()?;
 
     let mut intervals = Vec::new();
+    let mut events = Vec::<Event>::new();
     let mut finalized = false;
     for _ in 0..16_384 {
         let turn = session.poll(Duration::from_secs(2), 0, budget)?;
         assert!(turn.records_consumed() <= budget.get());
         assert!(turn.records_delivered() <= turn.records_consumed());
+        assert!(turn.events().len() <= budget.get());
+        events.extend_from_slice(turn.events());
         intervals.extend_from_slice(turn.intervals());
         finalized = turn.finalized();
         if finalized && !turn.capture_budget_exhausted() && !turn.stream_pending() {
@@ -177,7 +182,31 @@ fn consumer_can_open_stop_drain_query_and_close_a_session() -> Result<(), Box<dy
 
     assert!(finalized);
     assert_ne!(intervals, []);
+    let measured: Snapshot = session.snapshot_with_quality(0..u64::MAX)?;
+    let quality: Quality = measured.quality;
+    assert_eq!(quality.integrity, Integrity::Finalized);
+    assert_eq!(quality.pending_records, 0);
+    assert_eq!(quality.attempted, quality.submitted);
+    assert_eq!(quality.submitted, u64::try_from(events.len())?);
+    assert_eq!(quality.ring_losses, 0);
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| pair[0].time_ns() <= pair[1].time_ns())
+    );
+    assert!(events.iter().all(
+        |event| event.session_epoch() == intervals[0].key().session_epoch() && event.sequence() > 0
+    ));
+    assert!(events.iter().any(|event| matches!(
+        event.kind(),
+        EventKind::Wake {
+            task: TaskIdentity::Thread { .. },
+            kind: WakeKind::WakeupNew,
+            ..
+        }
+    )));
     let snapshot = session.snapshot(0..u64::MAX)?;
+    assert_eq!(snapshot, measured.intervals);
     assert_eq!(
         snapshot
             .iter()
@@ -222,6 +251,38 @@ mod idle_poll_measurement {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    #[test]
+    fn live_poll_reports_a_dead_target_and_invalidates_coverage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut target = IdleTarget(Command::new("/system/bin/sleep").arg("30").spawn()?);
+        let mut session = Session::open(SessionConfig::new(Target::process(i32::try_from(
+            target.0.id(),
+        )?)?))?;
+        target.0.kill()?;
+        target.0.wait()?;
+        let started = Instant::now();
+        let error = loop {
+            if let Err(error) =
+                session.poll_live(Duration::from_secs(5), NonZeroUsize::new(64).unwrap())
+            {
+                break error;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "dead target went unnoticed"
+            );
+        };
+        assert_eq!(
+            error.operation(),
+            Some(voir::support::CheckStage::VerifyTarget)
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(session.quality()?.integrity, voir::Integrity::Invalid);
+        assert!(session.snapshot(0..u64::MAX).is_err());
+        session.close()?;
+        Ok(())
     }
 
     fn process_cpu_ticks() -> Result<u64, Box<dyn std::error::Error>> {

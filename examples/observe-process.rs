@@ -10,8 +10,7 @@
 //! adb shell "rm -f $dir/observe-process && rmdir $dir"
 //! ```
 //!
-//! The default queue holds 4096 records. A busy target can exceed that limit
-//! before stop and fail the capture. Times are kernel-monotonic nanoseconds
+//! Polling releases ordered events throughout capture. Times are kernel-monotonic nanoseconds
 //! in `[start_ns, end_ns)`. Provisional intervals describe the last known state.
 //! Missing or unknown time, including an empty snapshot, cannot establish idleness.
 
@@ -51,35 +50,34 @@ fn observe(target: Target) -> Result<(), Box<dyn Error>> {
     use voir::{Session, SessionConfig};
 
     const BUDGET: NonZeroUsize = NonZeroUsize::new(64).unwrap();
-    // Keep all records queued until clean stop. Instant only bounds the wait.
-    const WATERMARK_NS: u64 = 0;
     let mut session = Session::open(SessionConfig::new(target))?;
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut records = 0;
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        let turn = session.poll(remaining, WATERMARK_NS, BUDGET)?;
+        let turn = session.poll_live(remaining, BUDGET)?;
         records += turn.records_delivered();
     }
 
     session.stop()?;
     loop {
-        let turn = session.try_drain(WATERMARK_NS, BUDGET)?;
+        let turn = session.poll_live(Duration::ZERO, BUDGET)?;
         records += turn.records_delivered();
         if turn.finalized() && !turn.capture_budget_exhausted() && !turn.stream_pending() {
             break;
         }
     }
-    let intervals = session.snapshot(0..u64::MAX)?;
+    let snapshot = session.snapshot_with_quality(0..u64::MAX)?;
     session.close()?;
 
     let mut out = io::stdout().lock();
     writeln!(
         out,
-        "pid={} records={records} retained_intervals={} coverage=partial",
+        "pid={} records={records} retained_intervals={} coverage=partial quality={:?}",
         target.pid(),
-        intervals.len()
+        snapshot.intervals.len(),
+        snapshot.quality
     )?;
-    for interval in intervals {
+    for interval in snapshot.intervals {
         let key = interval.key();
         writeln!(
             out,

@@ -2,6 +2,47 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::engine::scheduler;
 
+/// Final validation requires stopped hooks, an empty ring and a flushed reorder queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Integrity {
+    Live,
+    Draining,
+    Finalized,
+    Invalid,
+}
+
+/// Cumulative scheduler diagnostics. Live counters are sampled separately across CPUs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Quality {
+    pub integrity: Integrity,
+    pub attempted: u64,
+    pub submitted: u64,
+    pub ring_losses: u64,
+    pub read_failures: u64,
+    pub map_failures: u64,
+    pub invalid_fields: u64,
+    pub identity_failures: u64,
+    pub decoder_errors: u64,
+    pub rejected_reentry: u64,
+    pub pending_records: usize,
+    /// Sampled thread identities still lacking an unambiguous event match.
+    pub unresolved_samples: usize,
+    /// Threads that disappeared during the initial proc enumeration.
+    pub vanished: u32,
+}
+
+/// Intervals clipped to a requested half-open monotonic window. Gaps remain unknown.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Snapshot {
+    pub window: std::ops::Range<u64>,
+    /// Oldest permitted history time. This cutoff alone establishes no coverage.
+    pub retained_from_ns: u64,
+    pub intervals: Vec<TaskInterval>,
+    pub quality: Quality,
+}
+
 /// Scheduler classification for one observed task interval.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]

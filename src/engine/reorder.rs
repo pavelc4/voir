@@ -78,6 +78,10 @@ impl Queue {
         self.records.pop()
     }
 
+    pub(crate) fn oldest_ns(&self) -> Option<u64> {
+        self.records.last().map(|record| record.meta.ktime_ns)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.records.len()
     }

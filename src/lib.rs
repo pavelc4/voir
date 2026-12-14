@@ -30,16 +30,17 @@ mod backend;
     not(test),
     expect(
         dead_code,
-        reason = "Normalized capture records remain private to the backend and engine"
+        reason = "Health map types are only consumed on supported Android targets"
     )
 )]
 mod observation;
 
 pub use collectors::Collector;
 pub use error::Error;
+pub use observation::{Event as EventKind, Record as Event, TaskIdentity, WakeKind};
 pub use session::{SessionConfig, Target};
 pub use support::check_support;
-pub use types::{SchedulerState, TaskInterval, TaskKey};
+pub use types::{Integrity, Quality, SchedulerState, Snapshot, TaskInterval, TaskKey};
 
 #[cfg(all(
     feature = "ebpf",

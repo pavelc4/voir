@@ -66,6 +66,8 @@ pub enum Operation {
     Platform,
     /// Read or validate the platform's process clock tick rate.
     ClockTicks,
+    /// Read the monotonic event clock.
+    MonotonicClock,
     /// Open and validate the original process directory.
     OpenTarget,
     /// Recheck the retained process identity or its exact kernel birth.

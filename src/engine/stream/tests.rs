@@ -71,6 +71,82 @@ pub(super) fn stream(cpus: usize) -> Stream {
 }
 
 #[test]
+fn quality_distinguishes_unresolved_samples_pending_output_and_loss() {
+    let mut stream = stream(2);
+    let mut snapshot = super::bootstrap::snapshot(&[(42, 10), (44, 20)], 1);
+    snapshot.threads[0].read_ns = (1, 5);
+    stream.bootstrap(&snapshot, 10.try_into().unwrap()).unwrap();
+    let mut counters = health(7, &[(1, 1), (1, 1)]);
+    stream.observe(fork(7, 1, 10, 0)).unwrap();
+    stream.observe(exit(7, 1, 20, 1)).unwrap();
+    let live = stream.quality(&counters, false);
+    assert_eq!(live.integrity, Integrity::Live);
+    assert_eq!(
+        (live.vanished, live.unresolved_samples, live.pending_records),
+        (1, 2, 2)
+    );
+    stream.finish(&counters).unwrap();
+    stream.next().unwrap().unwrap();
+    assert_eq!(
+        stream.quality(&counters, true).integrity,
+        Integrity::Draining
+    );
+    stream.next().unwrap().unwrap();
+    let clean = stream.quality(&counters, true);
+    assert_eq!(clean.integrity, Integrity::Finalized);
+    assert_eq!(
+        (clean.attempted, clean.submitted, clean.ring_losses),
+        (2, 2, 0)
+    );
+    assert_eq!((clean.unresolved_samples, clean.pending_records), (1, 0));
+    counters.epoch = stream.restart().unwrap();
+    counters.per_cpu[1].counters[STAT_RESERVATION_FAILED] = 2;
+    counters.per_cpu[0].counters[STAT_MAP_FAILED] = 3;
+    assert!(stream.finish(&counters).is_err());
+    let failed = stream.quality(&counters, true);
+    assert_eq!(failed.integrity, Integrity::Invalid);
+    assert_eq!((failed.ring_losses, failed.map_failures), (2, 3));
+    assert!(stream.snapshot(0..100).is_err());
+}
+
+#[test]
+fn budget_exhaustion_defers_release_until_the_ring_has_been_drained() {
+    let mut stream = stream(2);
+    let birth = fork(7, 1, 10, 0);
+    let death = exit(7, 1, 20, 1);
+    stream.observe(death).unwrap();
+    stream.after_drain(30, true).unwrap();
+    assert!(stream.next_event().unwrap().is_none());
+    stream.observe(birth).unwrap();
+    stream.after_drain(31, false).unwrap();
+    assert_eq!(stream.next_event().unwrap().unwrap().0, birth);
+    let (record, intervals) = stream.next_event().unwrap().unwrap();
+    assert_eq!(record, death);
+    assert_eq!(intervals[0].unwrap().start_ns(), 10);
+    assert!(matches!(
+        stream.after_drain(29, true),
+        Err(Error::Reorder(reorder::Error::Watermark { .. }))
+    ));
+    assert!(stream.snapshot(0..100).is_err());
+}
+
+#[test]
+fn live_deadline_tracks_the_oldest_record_and_the_exclusive_boundary() {
+    let mut stream = stream(2);
+    assert_eq!(stream.release_in(0), None);
+    stream.observe(exit(7, 1, 20, 1)).unwrap();
+    stream.observe(fork(7, 1, 10, 0)).unwrap();
+    assert_eq!(stream.release_in(10 + REORDER_NS), Some(1));
+    assert_eq!(stream.release_in(11 + REORDER_NS), Some(0));
+    stream.after_drain(11, false).unwrap();
+    stream.next().unwrap().unwrap();
+    assert_eq!(stream.release_in(11 + REORDER_NS), Some(10));
+    stream.after_drain(21, false).unwrap();
+    stream.next().unwrap().unwrap();
+    assert_eq!(stream.release_in(u64::MAX), None);
+}
+
+#[test]
 fn ordered_records_on_each_cpu_finish_with_clean_health() {
     let mut stream = stream(2);
     stream.observe(fork(7, 1, 10, 0)).unwrap();

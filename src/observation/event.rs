@@ -2,7 +2,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 /// Validated task metadata; presence does not by itself establish continuity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TaskIdentity {
+pub enum TaskIdentity {
     Idle {
         cpu: u32,
     },
@@ -23,15 +23,18 @@ pub(crate) struct Meta {
     pub(crate) cpu: u32,
 }
 
+/// A successful wake, first activation, or wake attempt respectively.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WakeKind {
+pub enum WakeKind {
     Wakeup,
     WakeupNew,
     Waking,
 }
 
+/// Scheduler or lifecycle transition, including both sides of switches and forks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Event {
+#[non_exhaustive]
+pub enum Event {
     Switch {
         prev: TaskIdentity,
         next: TaskIdentity,
@@ -51,8 +54,41 @@ pub(crate) enum Event {
     },
 }
 
+/// A validated event in reduction order. Identity continuity depends on session quality.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Record {
+pub struct Record {
     pub(crate) meta: Meta,
     pub(crate) event: Event,
+}
+
+impl Record {
+    /// Source time in kernel monotonic nanoseconds, excluding suspend.
+    #[must_use]
+    pub const fn time_ns(self) -> u64 {
+        self.meta.ktime_ns
+    }
+
+    /// CPU running the hook, which can differ from a wake's destination.
+    #[must_use]
+    pub const fn cpu(self) -> u32 {
+        self.meta.cpu
+    }
+
+    /// Per-CPU attempt sequence within the capture epoch.
+    #[must_use]
+    pub const fn sequence(self) -> u64 {
+        self.meta.sequence.get()
+    }
+
+    /// Epoch shared with task keys from this session.
+    #[must_use]
+    pub const fn session_epoch(self) -> u64 {
+        self.meta.session_epoch.get()
+    }
+
+    /// Validated scheduler payload.
+    #[must_use]
+    pub const fn kind(self) -> Event {
+        self.event
+    }
 }

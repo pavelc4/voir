@@ -157,24 +157,38 @@ impl CapturePump {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn poll_until(
         &mut self,
         deadline: Option<Instant>,
         budget: NonZeroUsize,
         consume: impl FnMut(Result<Record, BackendError>),
     ) -> Result<Drain, BackendError> {
+        self.wait(deadline)?;
+        Ok(self.drain(budget, consume))
+    }
+
+    pub(crate) fn wait(&mut self, deadline: Option<Instant>) -> Result<(), BackendError> {
         if !self.pending && self.state == PumpState::Active {
-            let ready = self
-                .reactor
+            self.reactor
                 .poll_token_until(deadline, CAPTURE_TOKEN)
                 .map_err(|error| BackendError::new(Operation::PollRing, error))?;
-            if !ready {
-                return Ok(Drain::default());
-            }
         }
+        Ok(())
+    }
+
+    pub(crate) fn drain(
+        &mut self,
+        budget: NonZeroUsize,
+        consume: impl FnMut(Result<Record, BackendError>),
+    ) -> Drain {
         let report = self.capture.drain(budget, consume);
         self.pending = report.budget_exhausted;
-        Ok(report)
+        report
+    }
+
+    pub(crate) fn verify_target(&self) -> Result<(), BackendError> {
+        self.capture.verify_target()
     }
 
     pub(crate) fn take_bootstrap(

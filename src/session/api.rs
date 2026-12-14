@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{SessionConfig, runtime};
-use crate::{TaskInterval, support::CheckStage};
+use crate::{Event, Quality, Snapshot, TaskInterval, support::CheckStage};
 
 static NEXT_SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -55,13 +55,34 @@ impl Error for SessionError {
 pub struct SessionTurn {
     records_consumed: usize,
     records_delivered: usize,
+    events: Vec<Event>,
     intervals: Vec<TaskInterval>,
     capture_budget_exhausted: bool,
     stream_pending: bool,
     finalized: bool,
 }
 
+impl From<runtime::Turn> for SessionTurn {
+    fn from(turn: runtime::Turn) -> Self {
+        Self {
+            records_consumed: turn.capture.consumed,
+            records_delivered: turn.capture.delivered,
+            events: turn.events,
+            intervals: turn.intervals,
+            capture_budget_exhausted: turn.capture.budget_exhausted,
+            stream_pending: turn.stream_pending,
+            finalized: turn.finalized,
+        }
+    }
+}
+
 impl SessionTurn {
+    /// Ordered events reduced this turn, including events buffered on earlier turns.
+    #[must_use]
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
     /// Returns the number of raw ring records consumed in this turn.
     #[must_use]
     pub const fn records_consumed(&self) -> usize {
@@ -135,18 +156,10 @@ impl Session {
         before_ns: u64,
         budget: NonZeroUsize,
     ) -> Result<SessionTurn, SessionError> {
-        let turn = self
-            .core
+        self.core
             .try_drain(before_ns, budget)
-            .map_err(SessionError)?;
-        Ok(SessionTurn {
-            records_consumed: turn.capture.consumed,
-            records_delivered: turn.capture.delivered,
-            intervals: turn.intervals,
-            capture_budget_exhausted: turn.capture.budget_exhausted,
-            stream_pending: turn.stream_pending,
-            finalized: turn.finalized,
-        })
+            .map(Into::into)
+            .map_err(SessionError)
     }
 
     /// Waits up to `timeout` for capture readiness, then processes bounded work.
@@ -167,18 +180,46 @@ impl Session {
         before_ns: u64,
         budget: NonZeroUsize,
     ) -> Result<SessionTurn, SessionError> {
-        let turn = self
-            .core
+        self.core
             .poll(timeout, before_ns, budget)
-            .map_err(SessionError)?;
-        Ok(SessionTurn {
-            records_consumed: turn.capture.consumed,
-            records_delivered: turn.capture.delivered,
-            intervals: turn.intervals,
-            capture_budget_exhausted: turn.capture.budget_exhausted,
-            stream_pending: turn.stream_pending,
-            finalized: turn.finalized,
-        })
+            .map(Into::into)
+            .map_err(SessionError)
+    }
+
+    /// Polls with a 200 µs cross-CPU reorder allowance on `CLOCK_MONOTONIC`.
+    /// The earliest queued record and one-second target check also bound the wait.
+    /// A full drain budget defers advancement until the ring has been drained.
+    /// After stopping, keep polling until finalized with no pending output.
+    ///
+    /// # Errors
+    /// Returns a [`SessionError`] on clock, target, capture, ordering or allocation failure.
+    pub fn poll_live(
+        &mut self,
+        timeout: Duration,
+        budget: NonZeroUsize,
+    ) -> Result<SessionTurn, SessionError> {
+        self.core
+            .poll_live(timeout, budget)
+            .map(Into::into)
+            .map_err(SessionError)
+    }
+
+    /// Reads cumulative counters, including after an epoch has been invalidated.
+    ///
+    /// # Errors
+    /// Returns a [`SessionError`] if a health map cannot be read.
+    pub fn quality(&self) -> Result<Quality, SessionError> {
+        self.core.quality().map_err(SessionError)
+    }
+
+    /// Queries the same retained intervals as [`Self::snapshot`] with cutoff and diagnostics.
+    ///
+    /// # Errors
+    /// Returns a [`SessionError`] for an invalidated stream, allocation or map read failure.
+    pub fn snapshot_with_quality(&self, window: Range<u64>) -> Result<Snapshot, SessionError> {
+        self.core
+            .snapshot_with_quality(window)
+            .map_err(SessionError)
     }
 
     /// Queries retained intervals clipped to a kernel-monotonic range.

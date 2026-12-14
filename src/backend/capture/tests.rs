@@ -157,7 +157,7 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
         health
             .per_cpu
             .iter()
-            .all(|cpu| !cpu.busy && cpu.rejected_reentry == [0; GUARD_COUNT - 1])
+            .all(|cpu| !cpu.busy && cpu.rejected_reentry == [0; voir_wire::HOOK_COUNT])
     );
     assert_eq!(health.decoder_errors, 0);
     assert_eq!(health.identity_errors, 0);
@@ -390,6 +390,133 @@ fn check_reordering(records: &[Record], health: &Health) {
     println!(
         "reorder capture: records={emitted}, cpu_group_inversions={inversions}, timestamp_regressions=0, per_cpu_order=ok, capacity=invalidated, late=invalidated"
     );
+}
+
+fn wake_while_fork_guard_is_held(mut capture: Capture) -> Result<Health, Box<dyn Error>> {
+    use aya::maps::PerCpuValues;
+
+    let anchor = confirm_anchor(&capture.bpf, &capture.target)?;
+    let mut guards = PerCpuArray::<_, [u64; GUARD_COUNT]>::try_from(
+        capture.bpf.map_mut("SCHED_GUARD").unwrap(),
+    )?;
+    let mut held = guards.get(&0, 0)?.to_vec();
+    for guard in &mut held {
+        guard[0] = u64::from(voir_wire::KIND_FORK);
+    }
+    guards.set(0, PerCpuValues::try_from(held)?, 0)?;
+    capture.attach("voir_sched_wakeup", "sched_wakeup")?;
+    capture.attach("voir_sched_waking", "sched_waking")?;
+    capture.activate(epoch())?;
+    thread::spawn(workload).join().unwrap();
+    capture.stop()?;
+    assert_eq!(confirm_anchor(&capture.bpf, &capture.target)?, anchor);
+
+    let mut guards = PerCpuArray::<_, [u64; GUARD_COUNT]>::try_from(
+        capture.bpf.map_mut("SCHED_GUARD").unwrap(),
+    )?;
+    let mut released = guards.get(&0, 0)?.to_vec();
+    for guard in &mut released {
+        assert_eq!(guard[0], u64::from(voir_wire::KIND_FORK));
+        guard[0] = 0;
+    }
+    guards.set(0, PerCpuValues::try_from(released)?, 0)?;
+    assert_eq!(
+        capture.drain(NonZeroUsize::MIN, |_| panic!("nested wake delivered")),
+        Drain::default()
+    );
+    Ok(capture.health()?)
+}
+
+#[test]
+fn nested_wakeups_keep_target_loss_fail_closed_and_filter_unrelated_tasks()
+-> Result<(), Box<dyn Error>> {
+    use crate::engine::stream::{Continuity, Error as StreamError};
+    use voir_wire::{KIND_FORK, KIND_WAKEUP, KIND_WAKING};
+
+    #[derive(Debug)]
+    enum Case {
+        Unanchored,
+        Unreadable,
+        Target,
+        Other,
+    }
+
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    let fork = usize::from(KIND_FORK);
+    for case in [
+        Case::Unanchored,
+        Case::Unreadable,
+        Case::Target,
+        Case::Other,
+    ] {
+        let mut capture = Capture::prepared(&config()?, epoch())?;
+        match case {
+            Case::Unanchored => {}
+            Case::Unreadable => {
+                let mut offsets = Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
+                    capture.bpf.map_mut("TASK_OFFSETS").unwrap(),
+                )?;
+                let mut invalid = offsets.get(&0, 0)?;
+                invalid[voir_wire::TASK_TGID] = u64::MAX;
+                offsets.set(0, &invalid, 0)?;
+            }
+            Case::Target => {
+                let mut seed = Capture::open(&config()?, epoch())?;
+                thread::spawn(workload).join().unwrap();
+                seed.stop()?;
+                let start = confirm_anchor(&seed.bpf, &seed.target)?.unwrap();
+                HashMap::<_, u32, u64>::try_from(capture.bpf.map_mut("TARGET_START").unwrap())?
+                    .insert(&0, &start, 0)?;
+            }
+            Case::Other => {
+                Array::<_, u32>::try_from(capture.bpf.map_mut("TARGET_TGID").unwrap())?.set(
+                    0,
+                    &u32::MAX,
+                    0,
+                )?;
+            }
+        }
+        let health = wake_while_fork_guard_is_held(capture)?;
+        assert!(health.finalized);
+        for kind in [KIND_WAKEUP, KIND_WAKING] {
+            let mut seen = false;
+            for cpu in &health.per_cpu {
+                assert!(!cpu.busy);
+                assert_eq!(cpu.counters, [0; STAT_COUNT]);
+                let rejected = if kind == KIND_WAKEUP {
+                    cpu.wakeups[fork - 1]
+                } else {
+                    cpu.wakings[fork - 1]
+                };
+                assert_eq!(
+                    cpu.rejected_reentry[usize::from(kind) - 1],
+                    rejected.target.saturating_add(rejected.unknown)
+                );
+                seen |= match case {
+                    Case::Target => rejected.target > 0,
+                    Case::Other => rejected.other > 0,
+                    Case::Unanchored | Case::Unreadable => {
+                        assert_eq!(rejected.target, 0);
+                        rejected.unknown > 0
+                    }
+                };
+            }
+            assert!(seen, "missing {case:?} wake kind {kind}");
+        }
+        let mut continuity = Continuity::new(epoch(), health.per_cpu.len().try_into()?).unwrap();
+        let result = continuity.finish(&health);
+        if matches!(case, Case::Other) {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(StreamError::Reentry {
+                kind, wakeup: Some((outer, _)), ..
+            }) if (kind == usize::from(KIND_WAKEUP) || kind == usize::from(KIND_WAKING)) && outer == fork));
+        }
+        assert_eq!(descriptors()?, baseline);
+        assert_eq!(ring_mappings()?, mappings);
+    }
+    Ok(())
 }
 
 #[test]

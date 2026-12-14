@@ -364,14 +364,59 @@ fn reader_errors_busy_guards_and_each_reentry_kind_prevent_finalization() {
         stream.finish(&final_health),
         Err(Error::Busy { cpu: 0 })
     ));
-    for kind in 1..voir_wire::GUARD_COUNT {
+    for kind in 1..=voir_wire::HOOK_COUNT {
         let mut stream = self::stream(1);
         let mut final_health = health(7, &[(0, 0)]);
         final_health.per_cpu[0].rejected_reentry[kind - 1] = 3;
         assert!(
-            matches!(stream.finish(&final_health), Err(Error::Reentry { cpu: 0, kind: actual, count: 3 }) if actual == kind)
+            matches!(stream.finish(&final_health), Err(Error::Reentry { cpu: 0, kind: actual, count: 3, wakeup: None }) if actual == kind)
         );
     }
+}
+
+#[test]
+fn wakeup_attribution_describes_loss_without_permitting_a_partial_snapshot() {
+    use voir_wire::{KIND_EXIT, KIND_FORK, KIND_WAKEUP, KIND_WAKING};
+
+    for (hook, target, unknown, lost) in [
+        (KIND_WAKEUP, 1, 0, 1),
+        (KIND_WAKING, 0, 2, 2),
+        (KIND_WAKEUP, u64::MAX, 1, u64::MAX),
+    ] {
+        let mut stream = stream(1);
+        stream.observe(fork(7, 1, 10, 0)).unwrap();
+        let mut final_health = health(7, &[(1, 1)]);
+        let cpu = &mut final_health.per_cpu[0];
+        cpu.rejected_reentry[usize::from(hook) - 1] = lost;
+        let wakes = if hook == KIND_WAKEUP {
+            &mut cpu.wakeups
+        } else {
+            &mut cpu.wakings
+        };
+        wakes[usize::from(KIND_FORK) - 1].other = 1;
+        let rejected = &mut wakes[usize::from(KIND_EXIT) - 1];
+        rejected.target = target;
+        rejected.other = 1;
+        rejected.unknown = unknown;
+        assert!(matches!(
+            stream.finish(&final_health),
+            Err(Error::Reentry { cpu: 0, kind, count, wakeup: Some((6, detail)) })
+                if kind == usize::from(hook) && count == lost && detail.target == target
+                    && detail.other == 1 && detail.unknown == unknown
+        ));
+        assert!(matches!(stream.history(), Err(Error::Invalidated)));
+    }
+}
+
+#[test]
+fn unrelated_nested_wakeups_allow_a_complete_snapshot() {
+    let mut stream = stream(1);
+    stream.observe(fork(7, 1, 10, 0)).unwrap();
+    let mut final_health = health(7, &[(1, 1)]);
+    final_health.per_cpu[0].wakeups[usize::from(voir_wire::KIND_FORK) - 1].other = 1;
+    final_health.per_cpu[0].wakings[usize::from(voir_wire::KIND_FORK) - 1].other = 1;
+    stream.finish(&final_health).unwrap();
+    assert!(stream.history().is_ok());
 }
 
 #[test]

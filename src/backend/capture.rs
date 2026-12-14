@@ -10,7 +10,10 @@ use aya::{
     maps::{Array, HashMap, MapData, MapError, PerCpuArray, RingBuf},
     programs::{RawTracePoint, raw_trace_point::RawTracePointLinkId},
 };
-use voir_wire::{GUARD_COUNT, STAT_COUNT, TASK_OFFSET_COUNT};
+use voir_wire::{
+    GUARD_COUNT, GUARD_WAKE_OTHER, GUARD_WAKE_STRIDE, GUARD_WAKE_TARGET, GUARD_WAKE_UNKNOWN,
+    STAT_COUNT, TASK_OFFSET_COUNT,
+};
 
 use super::{capabilities, reader::Reader};
 use crate::{
@@ -19,7 +22,7 @@ use crate::{
     error::{BackendError, BackendFailure, Operation},
     observation::{
         Record,
-        health::{CpuHealth, Health},
+        health::{CpuHealth, Health, RejectedWakeups},
     },
     session::bootstrap::{self, Process},
 };
@@ -347,10 +350,21 @@ impl Capture {
         let per_cpu = stats
             .iter()
             .zip(guards.iter())
-            .map(|(stats, guard)| CpuHealth {
-                counters: *stats,
-                rejected_reentry: std::array::from_fn(|index| guard[index + 1]),
-                busy: guard[0] != 0,
+            .map(|(stats, guard)| {
+                let wakes = |offset: usize| {
+                    std::array::from_fn(|index| RejectedWakeups {
+                        target: guard[offset + GUARD_WAKE_TARGET + index],
+                        other: guard[offset + GUARD_WAKE_OTHER + index],
+                        unknown: guard[offset + GUARD_WAKE_UNKNOWN + index],
+                    })
+                };
+                CpuHealth {
+                    counters: *stats,
+                    rejected_reentry: std::array::from_fn(|index| guard[index + 1]),
+                    wakeups: wakes(0),
+                    wakings: wakes(GUARD_WAKE_STRIDE),
+                    busy: guard[0] != 0,
+                }
             })
             .collect();
         Ok(Health {

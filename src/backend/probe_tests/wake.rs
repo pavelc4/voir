@@ -1,6 +1,11 @@
 use super::*;
 use crate::observation::WakeKind;
-use std::{io, sync::mpsc, time::Instant};
+use std::{
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    sync::mpsc,
+    time::Instant,
+};
 use voir_wire::{GUARD_COUNT, TASK_CPU};
 
 unsafe extern "C" {
@@ -55,6 +60,45 @@ fn wait_until_sleeping(tid: u32) -> Result<(), Box<dyn Error>> {
     }
 }
 
+fn exchange_wakes(
+    tid: u32,
+    mut release: io::PipeWriter,
+    mut replies: UnixStream,
+) -> Result<(), Box<dyn Error>> {
+    replies.set_read_timeout(Some(Duration::from_secs(2)))?;
+    for round in 0..16 {
+        wait_until_sleeping(tid)?;
+        release.write_all(&[round])?;
+        let mut reply = [0];
+        replies.read_exact(&mut reply)?;
+        assert_eq!(reply, [round]);
+    }
+    Ok(())
+}
+
+fn drain_until_exit(
+    ring: &mut RingBuf<MapData>,
+    records: &mut Vec<Record>,
+    tid: u32,
+) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let start = records.len();
+        records.extend(drain(ring, 30_000 - start)?);
+        if records[start..]
+            .iter()
+            .any(|record| matches!(record.event, Event::Exit { task } if task_tid(task) == tid))
+        {
+            return Ok(());
+        }
+        assert!(
+            records.len() < 30_000 && Instant::now() < deadline,
+            "missing worker exit"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
 -> Result<(), Box<dyn Error>> {
@@ -75,8 +119,8 @@ fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
     enable(&mut bpf)?;
     let links = attach_all(&mut bpf)?;
     let (ready_tx, ready_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+    let (mut wait, release) = io::pipe()?;
+    let (replies, mut ack) = UnixStream::pair()?;
     let worker = thread::spawn(move || {
         let _affinity = Affinity::pin(target).unwrap();
         let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
@@ -84,8 +128,9 @@ fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
         let (_, fields) = stat.rsplit_once(") ").unwrap();
         let ticks: u64 = fields.split_whitespace().nth(19).unwrap().parse().unwrap();
         ready_tx.send((tid, ticks)).unwrap();
+        let mut byte = [0];
         for _ in 0..16 {
-            if release_rx.recv().is_err() || done_tx.send(()).is_err() {
+            if wait.read_exact(&mut byte).is_err() || ack.write_all(&byte).is_err() {
                 return;
             }
         }
@@ -94,12 +139,9 @@ fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
     wait_until_sleeping(tid)?;
     let mut records = drain(&mut ring, 30_000)?;
     let initial_records = records.len();
-    for _ in 0..16 {
-        wait_until_sleeping(tid)?;
-        release_tx.send(())?;
-        done_rx.recv_timeout(Duration::from_secs(2))?;
-    }
+    exchange_wakes(tid, release, replies)?;
     worker.join().unwrap();
+    drain_until_exit(&mut ring, &mut records, tid)?;
     detach_all(&mut bpf, links)?;
     records.extend(drain(&mut ring, 30_000)?);
     assert!(ring.next().is_none());
@@ -271,7 +313,7 @@ fn reentry_is_counted_before_aliasing_stats_and_capture_resumes_when_released()
     )?
     .get(&0, 0)?;
     assert!(rejected.iter().all(|cpu| cpu[0] == 1));
-    for kind in 1..GUARD_COUNT {
+    for kind in 1..=voir_wire::HOOK_COUNT {
         assert!(
             rejected.iter().any(|cpu| cpu[kind] > 0),
             "hook kind {kind} never rejected"

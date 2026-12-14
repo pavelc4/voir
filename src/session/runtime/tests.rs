@@ -45,13 +45,13 @@ fn private_session_core_reconciles_bootstrap_drains_final_health_and_queries_his
 
     let budget = NonZeroUsize::new(1).unwrap();
     let mut consumed = 0;
-    let mut intervals = 0;
+    let mut intervals = Vec::new();
     let mut finalized = false;
     for _ in 0..16_384 {
         let turn = session.try_drain(0, budget)?;
         assert!(turn.capture.consumed <= budget.get());
         consumed += turn.capture.consumed;
-        intervals += turn.intervals.len();
+        intervals.extend(turn.intervals);
         finalized = turn.finalized;
         if finalized && !turn.capture.budget_exhausted && !turn.stream_pending {
             break;
@@ -61,8 +61,18 @@ fn private_session_core_reconciles_bootstrap_drains_final_health_and_queries_his
     assert!(consumed > 0);
 
     let snapshot = session.snapshot(0..u64::MAX)?;
-    assert_ne!(snapshot, []);
-    assert_eq!(snapshot.len(), intervals);
+    assert_ne!(intervals, []);
+    assert_eq!(
+        snapshot
+            .iter()
+            .filter(|interval| !interval.is_provisional())
+            .copied()
+            .collect::<Vec<_>>(),
+        intervals
+    );
+    for interval in snapshot {
+        assert!(interval.start_ns() < interval.end_ns());
+    }
     session.close()?;
     assert_eq!(descriptors()?, baseline);
     assert_eq!(ring_mappings()?, mappings);

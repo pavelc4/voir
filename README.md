@@ -124,10 +124,13 @@ failures, and invalid fields. Sequences advance after target selection and befor
 payload reads and delivery. Identity failures before selection, rejected system
 events, and anchor map insertion failures have separate health counters;
 at sequence exhaustion capture stops on that CPU without reusing a sequence.
-An interrupting raw hook cannot borrow another hook's active per-CPU counters:
-a guard rejects it and counts the rejection separately by hook kind, before
-target selection. These health counters cover rejected cross-hook reentry;
-kernel suppression of same-program recursion is not yet read by the backend.
+A per-CPU guard rejects a raw hook that interrupts another hook. For nested
+`sched_waking` and `sched_wakeup` events, it checks the task without creating
+a process birth anchor. It counts wakeups known to be outside the target
+separately by enclosing hook. Those wakeups do not invalidate the capture.
+Rejected target wakeups, uncertain identities, and all other rejected hook
+kinds cause finalization to fail with `Reentry`. The backend cannot yet report
+same-program recursion suppressed by the kernel.
 Health reads expose these counters, decoder/epoch failures, and rejected identity
 confirmations. Reads while hooks run are separate observations; stop capture
 before reconciling final counters.

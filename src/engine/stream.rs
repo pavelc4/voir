@@ -8,7 +8,10 @@ use voir_wire::{
     STAT_RESERVATION_FAILED, STAT_SUBMITTED,
 };
 
-use crate::observation::{Meta, Record, health::Health};
+use crate::observation::{
+    Meta, Record,
+    health::{Health, RejectedWakeups},
+};
 
 use super::{
     history::{self, History},
@@ -60,6 +63,7 @@ pub(crate) enum Error {
         cpu: usize,
         kind: usize,
         count: u64,
+        wakeup: Option<(usize, RejectedWakeups)>,
     },
     Counter {
         cpu: usize,
@@ -198,12 +202,29 @@ impl Continuity {
                 if health.busy {
                     return Err(Error::Busy { cpu });
                 }
-                for (kind, &count) in health.rejected_reentry.iter().enumerate() {
+                for (index, &count) in health.rejected_reentry.iter().enumerate() {
                     if count != 0 {
+                        let kind = index + 1;
+                        let wakes = if kind == usize::from(voir_wire::KIND_WAKEUP) {
+                            Some(&health.wakeups)
+                        } else if kind == usize::from(voir_wire::KIND_WAKING) {
+                            Some(&health.wakings)
+                        } else {
+                            None
+                        };
+                        let wakeup = wakes.and_then(|slots| {
+                            slots
+                                .iter()
+                                .copied()
+                                .enumerate()
+                                .find(|(_, counts)| counts.target != 0 || counts.unknown != 0)
+                                .map(|(outer, counts)| (outer + 1, counts))
+                        });
                         return Err(Error::Reentry {
                             cpu,
-                            kind: kind + 1,
+                            kind,
                             count,
+                            wakeup,
                         });
                     }
                 }

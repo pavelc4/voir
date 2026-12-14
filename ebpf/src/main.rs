@@ -15,9 +15,10 @@ use aya_ebpf::{
     programs::RawTracePointContext,
 };
 use voir_wire::{
-    EXIT_SIZE, ExitRecord, FORK_SIZE, ForkRecord, GUARD_COUNT, Header, KIND_EXIT, KIND_FORK,
-    KIND_SWITCH, KIND_WAKEUP, KIND_WAKEUP_NEW, KIND_WAKING, STAT_ATTEMPTED, STAT_COUNT,
-    STAT_FILTERED, STAT_IDENTITY_FAILED, STAT_INVALID_FIELDS, STAT_MAP_FAILED, STAT_READ_FAILED,
+    EXIT_SIZE, ExitRecord, FORK_SIZE, ForkRecord, GUARD_COUNT, GUARD_WAKE_OTHER, GUARD_WAKE_STRIDE,
+    GUARD_WAKE_TARGET, GUARD_WAKE_UNKNOWN, HOOK_COUNT, Header, KIND_EXIT, KIND_FORK, KIND_SWITCH,
+    KIND_WAKEUP, KIND_WAKEUP_NEW, KIND_WAKING, STAT_ATTEMPTED, STAT_COUNT, STAT_FILTERED,
+    STAT_IDENTITY_FAILED, STAT_INVALID_FIELDS, STAT_MAP_FAILED, STAT_READ_FAILED,
     STAT_RESERVATION_FAILED, STAT_SUBMITTED, SWITCH_SIZE, SwitchRecord, TASK_CPU, TASK_EXIT_STATE,
     TASK_GROUP_LEADER, TASK_OFFSET_COUNT, TASK_PID, TASK_START, TASK_TGID, Task, WAKE_SIZE,
     WakeRecord, reported_switch_state,
@@ -83,11 +84,41 @@ impl Drop for StatsGuard {
     }
 }
 
-fn stats(kind: u16) -> Option<StatsGuard> {
+fn stats(kind: u16, wakeup: Option<(u64, u32, &Offsets)>) -> Option<StatsGuard> {
     let pointer = SCHED_STATS.get_ptr_mut(0)?;
     let guard = SCHED_GUARD.get_ptr_mut(0)?.cast::<u64>();
     // SAFETY: Aligned map slots remain live; migration is disabled by the raw tracepoint wrapper.
-    if unsafe { read_volatile(guard) } != 0 {
+    let outer = unsafe { read_volatile(guard) };
+    if outer != 0 {
+        let outer_index = match outer {
+            1 => 0,
+            2 => 1,
+            3 => 2,
+            4 => 3,
+            5 => 4,
+            6 => 5,
+            _ => HOOK_COUNT,
+        };
+        if matches!(kind, KIND_WAKEUP | KIND_WAKING) && outer_index < HOOK_COUNT {
+            let offset = if kind == KIND_WAKING {
+                GUARD_WAKE_STRIDE
+            } else {
+                0
+            };
+            let relation =
+                wakeup.and_then(|(task, target, offsets)| wakeup_target(task, target, offsets));
+            let base = match relation {
+                Some(true) => GUARD_WAKE_TARGET,
+                Some(false) => GUARD_WAKE_OTHER,
+                None => GUARD_WAKE_UNKNOWN,
+            };
+            // SAFETY: Each wake hook owns disjoint per-CPU slots. The outer index is bounded.
+            let count = unsafe { &mut *guard.add(offset + base + outer_index) };
+            *count = count.saturating_add(1);
+            if relation == Some(false) {
+                return None;
+            }
+        }
         // SAFETY: Kinds are 1..=6; Linux's per-program guard excludes same-kind recursion.
         let rejected = unsafe { &mut *guard.add(usize::from(kind)) };
         *rejected = rejected.saturating_add(1);
@@ -95,7 +126,7 @@ fn stats(kind: u16) -> Option<StatsGuard> {
     }
     // A nested IRQ before this store finishes and releases its guard before this hook resumes.
     // SAFETY: Only this CPU accesses the slot; IRQs after the store reject reentry.
-    unsafe { write_volatile(guard, 1) };
+    unsafe { write_volatile(guard, u64::from(kind)) };
     compiler_fence(Ordering::Acquire);
     // SAFETY: CPU migration is disabled; the guard excludes interrupting hooks until Drop.
     Some(StatsGuard {
@@ -127,6 +158,31 @@ fn identity(pointer: u64, offsets: &Offsets) -> Result<Task, ()> {
     })
 }
 
+fn leader_start(pointer: u64, offsets: &Offsets) -> Option<u64> {
+    let leader = read::<u64>(pointer, offsets[TASK_GROUP_LEADER]).ok()?;
+    read::<u64>(leader, offsets[TASK_START])
+        .ok()
+        .filter(|start| *start != 0)
+}
+
+// A rejected hook may consult an existing anchor, but must never establish one.
+fn wakeup_target(pointer: u64, target: u32, offsets: &Offsets) -> Option<bool> {
+    let task = identity(pointer, offsets).ok()?;
+    if task.tgid == 0 {
+        return None;
+    }
+    if task.tgid != target {
+        return Some(false);
+    }
+    let start = leader_start(pointer, offsets)?;
+    let range = TARGET_START_RANGE.get(0)?;
+    if start < range[0] || start >= range[1] {
+        return Some(false);
+    }
+    // SAFETY: Anchor values are immutable after insertion and never deleted during capture.
+    unsafe { TARGET_START.get(&0) }.map(|recorded| *recorded == start)
+}
+
 #[expect(
     clippy::inline_always,
     reason = "LLVM argument promotion exceeds BPF's five-register ABI unless this helper is inlined"
@@ -142,11 +198,7 @@ fn selected(
     if task_tgid != target {
         return false;
     }
-    let start = (|| {
-        let leader = read::<u64>(pointer, offsets[TASK_GROUP_LEADER])?;
-        read::<u64>(leader, offsets[TASK_START])
-    })();
-    let Some(start) = start.ok().filter(|start| *start != 0) else {
+    let Some(start) = leader_start(pointer, offsets) else {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return false;
     };
@@ -202,7 +254,7 @@ pub fn voir_sched_switch(context: RawTracePointContext) -> u32 {
     let Some((epoch, target, offsets)) = configuration() else {
         return 0;
     };
-    let Some(mut stats) = stats(KIND_SWITCH) else {
+    let Some(mut stats) = stats(KIND_SWITCH, None) else {
         return 0;
     };
     let time = clock();
@@ -253,7 +305,7 @@ pub fn voir_sched_fork(context: RawTracePointContext) -> u32 {
     let Some((epoch, target, offsets)) = configuration() else {
         return 0;
     };
-    let Some(mut stats) = stats(KIND_FORK) else {
+    let Some(mut stats) = stats(KIND_FORK, None) else {
         return 0;
     };
     let time = clock();
@@ -294,7 +346,7 @@ pub fn voir_sched_exit(context: RawTracePointContext) -> u32 {
     let Some((epoch, target, offsets)) = configuration() else {
         return 0;
     };
-    let Some(mut stats) = stats(KIND_EXIT) else {
+    let Some(mut stats) = stats(KIND_EXIT, None) else {
         return 0;
     };
     let time = clock();
@@ -317,11 +369,11 @@ fn wake(context: &RawTracePointContext, kind: u16) -> u32 {
     let Some((epoch, target, offsets)) = configuration() else {
         return 0;
     };
-    let Some(mut stats) = stats(kind) else {
+    let pointer = context.arg::<u64>(0);
+    let Some(mut stats) = stats(kind, Some((pointer, target, &offsets))) else {
         return 0;
     };
     let time = clock();
-    let pointer = context.arg::<u64>(0);
     let Ok(task) = identity(pointer, &offsets) else {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;

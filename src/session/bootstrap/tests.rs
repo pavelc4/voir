@@ -156,10 +156,14 @@ fn bootstrap_samples_threads_with_explicit_time_bounds_and_capacity() {
     let fixture = Fixture::new();
     fixture.thread(43, "124");
     let process = fixture.process().unwrap();
+    let before = super::monotonic_ns().unwrap();
     let snapshot = process.snapshot(2).unwrap();
+    let after = super::monotonic_ns().unwrap();
     assert_eq!(snapshot.threads.len(), 2);
     assert_eq!(snapshot.vanished, 0);
     for thread in &snapshot.threads {
+        let (start, end) = thread.read_ns;
+        assert!(before <= start && start <= end && end <= after);
         assert!(
             snapshot.started_at <= thread.sampled_at && thread.sampled_at <= snapshot.finished_at
         );

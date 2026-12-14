@@ -16,6 +16,7 @@ pub(crate) struct BirthSample {
     min_ns: u64,
     max_ns: u64,
     pub(crate) sampled_at: Instant,
+    read_ns: (u64, u64),
 }
 
 impl BirthSample {
@@ -33,6 +34,7 @@ impl BirthSample {
                 min_ns,
                 max_ns,
                 sampled_at,
+                read_ns: (0, u64::MAX),
             }),
             _ => Err(Error::InvalidSample),
         }
@@ -47,6 +49,7 @@ impl BirthSample {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Error {
     InvalidSample,
+    SnapshotConflict,
     UnverifiedTask,
     Identity,
     MissingExit,
@@ -69,6 +72,8 @@ pub(crate) struct Thread {
     tgid: NonZeroU32,
     epoch: NonZeroU64,
     sample: Option<BirthSample>,
+    reconciled: Option<NonZeroU64>,
+    ambiguous: bool,
     generation: u64,
     active: Option<Lifetime>,
     exited: Option<TaskIdentity>,
@@ -88,6 +93,8 @@ impl Thread {
             tgid: process,
             epoch,
             sample,
+            reconciled: None,
+            ambiguous: false,
             generation: 0,
             active: None,
             exited: None,
@@ -167,6 +174,31 @@ impl Thread {
         Ok(())
     }
 
+    fn reconcile(
+        &mut self,
+        time_ns: u64,
+        birth: NonZeroU64,
+        fork: bool,
+        exit: bool,
+    ) -> Result<(), Error> {
+        let Some(sample) = self.sample else {
+            return Ok(());
+        };
+        let (start, end) = sample.read_ns;
+        if time_ns < start || self.ambiguous || self.reconciled.is_some() {
+            return Ok(());
+        }
+        if time_ns <= end {
+            // A fork or exit within the read bounds can straddle the actual proc sample.
+            self.ambiguous = fork || exit;
+        } else if fork || !sample.contains(birth) {
+            return Err(Error::SnapshotConflict);
+        } else {
+            self.reconciled = Some(self.active.as_ref().ok_or(Error::Identity)?.key.incarnation);
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, record: Record) -> Result<Option<TaskInterval>, Error> {
         if let Some((task, fork_child)) = self.participant(record.event)? {
             let birth = self.birth(task)?;
@@ -192,6 +224,12 @@ impl Thread {
                 }
                 self.admit(task, record.meta.ktime_ns)?;
             }
+            self.reconcile(
+                record.meta.ktime_ns,
+                birth,
+                fork_child,
+                matches!(record.event, Event::Exit { .. }),
+            )?;
         }
         let Some(active) = &mut self.active else {
             return Ok(None);

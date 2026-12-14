@@ -42,6 +42,7 @@ pub(crate) enum Status {
 pub(crate) struct Entry {
     pub(crate) tid: NonZeroU32,
     pub(crate) sample: Option<BirthSample>,
+    pub(crate) sampled_incarnation: Option<NonZeroU64>,
     pub(crate) status: Status,
 }
 
@@ -243,6 +244,7 @@ impl Registry {
         Ok(self.threads.iter().map(|thread| Entry {
             tid: thread.tid,
             sample: thread.sample,
+            sampled_incarnation: thread.reconciled,
             status: match thread.key() {
                 Some(key) => Status::Active {
                     key,

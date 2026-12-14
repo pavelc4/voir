@@ -132,6 +132,22 @@ fn alive(stat: Stat) -> Result<Stat, TargetFailure> {
     Ok(stat)
 }
 
+pub(crate) fn monotonic_ns() -> io::Result<u64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: now is a writable timespec for this platform and is only borrowed for this call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    u64::try_from(now.tv_sec)
+        .ok()
+        .and_then(|s| s.checked_mul(1_000_000_000))
+        .and_then(|s| s.checked_add(u64::try_from(now.tv_nsec).ok()?))
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+}
+
 pub(crate) fn tick_ns(ticks: i64) -> Result<NonZeroU64, BackendError> {
     let hz = u64::try_from(ticks)
         .ok()
@@ -262,6 +278,8 @@ impl Process {
                     .and_then(|tid| u32::try_from(tid).ok())
                     .filter(|tid| *tid != 0 && *tid <= i32::MAX.unsigned_abs())
                     .ok_or_else(|| invalid(self.pid, "task tid"))?;
+                let clock = || monotonic_ns().map_err(|e| read_error(tid, "CLOCK_MONOTONIC", e));
+                let before = clock()?;
                 let stat = read(entry.path().join("stat"), tid, "task stat", 4096)
                     .and_then(|bytes| parse_stat(&bytes, tid))
                     .and_then(alive);
@@ -269,6 +287,7 @@ impl Process {
                     Ok(stat) => threads.push(ThreadSnapshot {
                         tid,
                         start_ticks: stat.start_ticks,
+                        read_ns: (before, clock()?),
                         sampled_at: Instant::now(),
                     }),
                     Err(TargetFailure::Lost { .. }) => vanished += 1,

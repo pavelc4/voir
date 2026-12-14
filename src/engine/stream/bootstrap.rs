@@ -21,6 +21,7 @@ pub(super) fn snapshot(threads: &[(u32, u64)], vanished: u32) -> Snapshot {
                 tid,
                 start_ticks,
                 sampled_at: started_at + Duration::from_millis(1),
+                read_ns: (0, u64::MAX),
             })
             .collect(),
         vanished,
@@ -29,6 +30,81 @@ pub(super) fn snapshot(threads: &[(u32, u64)], vanished: u32) -> Snapshot {
 
 fn entries(stream: &Stream) -> Vec<registry::Entry> {
     stream.registry().entries().unwrap().collect()
+}
+
+#[test]
+fn read_bounds_disambiguate_same_tick_reuse_without_backdating() {
+    for (read_ns, matched) in [
+        ((11, 19), Some(1)),
+        ((20, 30), None),
+        ((25, 35), None),
+        ((31, 39), Some(2)),
+    ] {
+        let mut stream = stream(2);
+        let mut snapshot = snapshot(&[(42, 10), (43, 20)], 0);
+        snapshot.threads[1].read_ns = read_ns;
+        let mut reuse = fork(7, 2, 30, 0);
+        reuse.event = Event::Fork {
+            parent: task(42, 100),
+            child: task(43, 201),
+        };
+        let mut end = exit(7, 2, 40, 1);
+        end.event = Event::Exit {
+            task: task(43, 201),
+        };
+        for record in [fork(7, 1, 10, 0), reuse, exit(7, 1, 20, 1), end] {
+            stream.observe(record).unwrap();
+        }
+        stream.bootstrap(&snapshot, 10.try_into().unwrap()).unwrap();
+        stream.finish(&health(7, &[(2, 2), (2, 2)])).unwrap();
+        while stream.next().unwrap().is_some() {}
+        assert_eq!(
+            entries(&stream)[1].sampled_incarnation.map(NonZeroU64::get),
+            matched
+        );
+        let intervals = stream.snapshot(0..100).unwrap();
+        assert_eq!(intervals.iter().filter(|i| !i.is_provisional()).count(), 2);
+        assert!(
+            intervals
+                .iter()
+                .all(|i| i.end_ns() <= 20 || i.start_ns() >= 30 || i.key().tid() == 42)
+        );
+    }
+}
+
+#[test]
+fn contradictory_post_read_birth_invalidates_instead_of_joining_histories() {
+    for record in [exit(7, 1, 30, 0), fork(7, 1, 30, 0)] {
+        let mut stream = stream(1);
+        let mut snapshot = snapshot(&[(42, 10), (43, 99)], 0);
+        snapshot.threads[1].read_ns = (10, 20);
+        stream.bootstrap(&snapshot, 10.try_into().unwrap()).unwrap();
+        stream.observe(record).unwrap();
+        stream.advance(31).unwrap();
+        assert!(matches!(
+            stream.next(),
+            Err(Error::Registry(registry::Error::Thread {
+                source: IdentityError::SnapshotConflict,
+                ..
+            }))
+        ));
+        assert_invalidated(&mut stream);
+    }
+}
+
+#[test]
+fn a_reversed_read_window_invalidates_the_entire_bootstrap() {
+    let mut stream = stream(1);
+    let mut snapshot = snapshot(&[(42, 10), (43, 20)], 0);
+    snapshot.threads[1].read_ns = (20, 19);
+    assert!(matches!(
+        stream.bootstrap(&snapshot, 10.try_into().unwrap()),
+        Err(Error::Registry(registry::Error::Thread {
+            source: IdentityError::InvalidSample,
+            ..
+        }))
+    ));
+    assert_invalidated(&mut stream);
 }
 
 fn assert_invalidated(stream: &mut Stream) {

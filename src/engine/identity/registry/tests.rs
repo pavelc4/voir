@@ -127,11 +127,13 @@ fn samples_stay_sorted_candidates_without_keys_or_scheduler_coverage() {
             Entry {
                 tid: 42.try_into().unwrap(),
                 sample: Some(first),
+                sampled_incarnation: None,
                 status: Status::Candidate,
             },
             Entry {
                 tid: 43.try_into().unwrap(),
                 sample: Some(second),
+                sampled_incarnation: None,
                 status: Status::Candidate,
             },
         ]

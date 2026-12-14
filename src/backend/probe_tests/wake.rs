@@ -105,14 +105,11 @@ fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
     let baseline = descriptors()?;
     let mappings = ring_mappings()?;
     let allowed = Affinity::current()?;
-    let cpus: Vec<u32> = (0..1024)
-        .filter(|cpu| allowed[usize::try_from(cpu / 64).unwrap()] & (1 << (cpu % 64)) != 0)
-        .collect();
-    assert!(
-        cpus.len() >= 2,
-        "cross-CPU wake test requires two allowed CPUs"
-    );
-    let (source, target) = (cpus[0], cpus[1]);
+    let mut cpus = (0..1024)
+        .filter(|cpu| allowed[usize::try_from(cpu / 64).unwrap()] & (1 << (cpu % 64)) != 0);
+    let (Some(source), Some(target)) = (cpus.next(), cpus.next()) else {
+        return Err("cross-CPU wake test requires two allowed CPUs".into());
+    };
     let original = Affinity::pin(source)?;
     let mut bpf = load_probe(2 * 1024 * 1024)?;
     let mut ring = take_ring(&mut bpf)?;
@@ -121,8 +118,11 @@ fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
     let (ready_tx, ready_rx) = mpsc::channel();
     let (mut wait, release) = io::pipe()?;
     let (replies, mut ack) = UnixStream::pair()?;
+    // Inherit the destination from fork through exit, including libc startup wakes.
+    let spawning = Affinity::pin(target)?;
+    let worker_mask = Affinity::current()?;
     let worker = thread::spawn(move || {
-        let _affinity = Affinity::pin(target).unwrap();
+        assert_eq!(Affinity::current().unwrap(), worker_mask);
         let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
         let tid: u32 = stat.split_whitespace().next().unwrap().parse().unwrap();
         let (_, fields) = stat.rsplit_once(") ").unwrap();
@@ -135,6 +135,7 @@ fn known_wakes_preserve_kind_lifetime_and_distinct_source_and_target_cpus()
             }
         }
     });
+    drop(spawning);
     let (tid, ticks) = ready_rx.recv_timeout(Duration::from_secs(2))?;
     wait_until_sleeping(tid)?;
     let mut records = drain(&mut ring, 30_000)?;

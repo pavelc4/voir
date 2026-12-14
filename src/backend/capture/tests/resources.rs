@@ -77,8 +77,11 @@ fn resource_failures_keep_sources_and_release_resources() -> Result<(), Box<dyn 
     if let Some(case) = std::env::var_os(CHILD) {
         let identity = Command::new("/system/bin/id").arg("-u").output()?;
         assert!(identity.status.success());
+        let case = case.to_str().ok_or("invalid resource failure case")?;
         assert_eq!(String::from_utf8(identity.stdout)?.trim(), "0");
-        match case.to_str().ok_or("invalid resource failure case")? {
+        match case {
+            "map-denied" => injected_map_failure(1)?,
+            "map-oom" => injected_map_failure(12)?,
             "map-first" => map_failure(0)?,
             "map-partial" => map_failure(4)?,
             "ring-consumer" => mapping_failure(0)?,
@@ -89,7 +92,14 @@ fn resource_failures_keep_sources_and_release_resources() -> Result<(), Box<dyn 
     }
     let baseline = descriptors()?;
     let mappings = ring_mappings()?;
-    for case in ["map-first", "map-partial", "ring-consumer", "ring-producer"] {
+    for case in [
+        "map-first",
+        "map-partial",
+        "ring-consumer",
+        "ring-producer",
+        "map-denied",
+        "map-oom",
+    ] {
         let output = Command::new(std::env::current_exe()?)
             .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
             .env(CHILD, case)
@@ -113,9 +123,77 @@ fn resource_failures_keep_sources_and_release_resources() -> Result<(), Box<dyn 
             "{case}: resource failure:{evidence}, tests=1, exit={}",
             output.status
         );
+        if matches!(case, "map-denied" | "map-oom") {
+            drop(load_object(crate::backend::PROBE_OBJECT, 4096)?);
+        }
         assert_eq!(descriptors()?, baseline);
         assert_eq!(ring_mappings()?, mappings);
     }
+    Ok(())
+}
+
+fn injected_map_failure(errno: u16) -> Result<(), Box<dyn Error>> {
+    // UID 2000 can create maps on some devices. Restrict only this child test thread.
+    #[repr(C)]
+    struct Instruction(u16, u8, u8, u32);
+    #[repr(C)]
+    struct Program {
+        len: u16,
+        filter: *const Instruction,
+    }
+    unsafe extern "C" {
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+    const PR_SET_NO_NEW_PRIVS: c_int = 38;
+    const PR_SET_SECCOMP: c_int = 22;
+    const SECCOMP_MODE_FILTER: usize = 2;
+    const SYS_BPF: u32 = 280; // Android arm64
+    const BPF_MAP_CREATE: u32 = 0;
+    let filter = [
+        Instruction(0x20, 0, 0, 0), // seccomp_data.nr
+        Instruction(0x15, 0, 3, SYS_BPF),
+        Instruction(0x20, 0, 0, 16), // low word of args[0]
+        Instruction(0x15, 0, 1, BPF_MAP_CREATE),
+        Instruction(0x06, 0, 0, 0x0005_0000 | u32::from(errno)), // RET_ERRNO
+        Instruction(0x06, 0, 0, 0x7fff_0000),                    // RET_ALLOW
+    ];
+    let program = Program {
+        len: filter.len().try_into()?,
+        filter: filter.as_ptr(),
+    };
+    drop(load_object(crate::backend::PROBE_OBJECT, 4096)?);
+    let baseline = descriptors()?;
+    let mappings = ring_mappings()?;
+    // SAFETY: prctl takes four word-sized arguments. The kernel copies this C-layout
+    // sock_fprog and its initialized instruction array before the call returns.
+    unsafe {
+        if prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) != 0
+            || prctl(
+                PR_SET_SECCOMP,
+                SECCOMP_MODE_FILTER,
+                &raw const program,
+                0usize,
+                0usize,
+            ) != 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    let error = load_object(crate::backend::PROBE_OBJECT, 4096)
+        .map(drop)
+        .expect_err("map creation did not return the injected error");
+    assert_eq!(error.operation, Operation::LoadObject);
+    let Some(aya::EbpfError::MapError(MapError::CreateError { name, io_error })) =
+        error.source().unwrap().downcast_ref::<aya::EbpfError>()
+    else {
+        panic!("expected map creation error: {error:?}");
+    };
+    assert_eq!(io_error.raw_os_error(), Some(i32::from(errno)));
+    assert_eq!(descriptors()?, baseline);
+    assert_eq!(ring_mappings()?, mappings);
+    println!(
+        "resource failure: verified_uid=0, stage=LoadObject, map={name}, injected_errno={errno}, cleanup=ok"
+    );
     Ok(())
 }
 

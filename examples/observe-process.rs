@@ -72,24 +72,13 @@ fn observe(target: Target) -> Result<(), Box<dyn Error>> {
     let mut out = io::stdout().lock();
     writeln!(
         out,
-        "pid={} records={records} retained_intervals={} coverage=partial quality={:?}",
+        "pid={} records={records} retained_intervals={} coverage=partial {}",
         target.pid(),
         snapshot.intervals.len(),
         snapshot.quality
     )?;
     for interval in snapshot.intervals {
-        let key = interval.key();
-        writeln!(
-            out,
-            "epoch={} tid={} incarnation={} start_ns={} end_ns={} state={:?} provisional={}",
-            key.session_epoch(),
-            key.tid(),
-            key.incarnation(),
-            interval.start_ns(),
-            interval.end_ns(),
-            interval.state(),
-            interval.is_provisional()
-        )?;
+        writeln!(out, "{interval}")?;
     }
     Ok(())
 }

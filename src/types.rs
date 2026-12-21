@@ -1,4 +1,7 @@
-use std::num::{NonZeroU32, NonZeroU64};
+use std::{
+    fmt,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use crate::engine::scheduler;
 
@@ -127,4 +130,107 @@ impl TaskInterval {
     pub const fn is_provisional(&self) -> bool {
         self.interval.provisional
     }
+
+    /// Returns the interval length in nanoseconds.
+    #[must_use]
+    pub const fn duration_ns(&self) -> u64 {
+        self.interval.end_ns.saturating_sub(self.interval.start_ns)
+    }
 }
+
+impl Quality {
+    /// Returns whether capture recorded any integrity failure, drop, mismatch, or error.
+    #[must_use]
+    pub const fn has_loss_or_error(&self) -> bool {
+        matches!(self.integrity, Integrity::Invalid)
+            || self.attempted != self.submitted
+            || self.ring_losses > 0
+            || self.read_failures > 0
+            || self.map_failures > 0
+            || self.invalid_fields > 0
+            || self.identity_failures > 0
+            || self.decoder_errors > 0
+            || self.rejected_reentry > 0
+    }
+}
+
+impl fmt::Display for Integrity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Live => "live",
+            Self::Draining => "draining",
+            Self::Finalized => "finalized",
+            Self::Invalid => "invalid",
+        })
+    }
+}
+
+impl fmt::Display for Quality {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "integrity={} attempted={} submitted={} ring_losses={} read_failures={} map_failures={} invalid_fields={} identity_failures={} decoder_errors={} rejected_reentry={} pending={} unresolved_samples={} vanished={}",
+            self.integrity,
+            self.attempted,
+            self.submitted,
+            self.ring_losses,
+            self.read_failures,
+            self.map_failures,
+            self.invalid_fields,
+            self.identity_failures,
+            self.decoder_errors,
+            self.rejected_reentry,
+            self.pending_records,
+            self.unresolved_samples,
+            self.vanished,
+        )
+    }
+}
+
+impl fmt::Display for SchedulerState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown => formatter.write_str("unknown"),
+            Self::Scheduled { cpu } => write!(formatter, "scheduled(cpu={cpu})"),
+            Self::Runnable => formatter.write_str("runnable"),
+            Self::SleepingOrBlocked { reported_state } => {
+                write!(formatter, "sleeping(state={reported_state})")
+            }
+            Self::StoppedOrOther { reported_state } => {
+                write!(formatter, "stopped(state={reported_state})")
+            }
+        }
+    }
+}
+
+impl fmt::Display for TaskKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "epoch={} tid={} inc={}",
+            self.session_epoch(),
+            self.tid(),
+            self.incarnation(),
+        )
+    }
+}
+
+impl fmt::Display for TaskInterval {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} [{}, {}) {}",
+            self.key(),
+            self.start_ns(),
+            self.end_ns(),
+            self.state(),
+        )?;
+        if self.is_provisional() {
+            formatter.write_str(" provisional")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

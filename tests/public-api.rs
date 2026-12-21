@@ -221,11 +221,37 @@ fn consumer_can_open_stop_drain_query_and_close_a_session() -> Result<(), Box<dy
         assert_ne!(key.tid(), 0);
         assert_ne!(key.incarnation(), 0);
         assert!(interval.start_ns() < interval.end_ns());
+        assert_eq!(
+            interval.duration_ns(),
+            interval.end_ns() - interval.start_ns()
+        );
         let _: SchedulerState = interval.state();
+        assert!(interval.to_string().contains(&key.to_string()));
     }
+    assert!(!quality.has_loss_or_error());
+    assert!(quality.to_string().contains("integrity=finalized"));
+    assert!(events[0].to_string().contains("seq="));
 
     session.close()?;
     Ok(())
+}
+
+#[test]
+fn consumer_can_format_public_types_for_logging() {
+    assert_eq!(
+        voir::SchedulerState::Scheduled { cpu: 3 }.to_string(),
+        "scheduled(cpu=3)"
+    );
+    assert_eq!(
+        voir::SchedulerState::SleepingOrBlocked { reported_state: 1 }.to_string(),
+        "sleeping(state=1)"
+    );
+    assert_eq!(
+        voir::TaskIdentity::Idle { cpu: 2 }.to_string(),
+        "idle(cpu=2)"
+    );
+    assert_eq!(voir::WakeKind::WakeupNew.to_string(), "wakeup_new");
+    assert_eq!(voir::Integrity::Finalized.to_string(), "finalized");
 }
 
 #[cfg(all(

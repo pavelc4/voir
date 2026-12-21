@@ -1,4 +1,7 @@
-use std::num::{NonZeroU32, NonZeroU64};
+use std::{
+    fmt,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 /// Validated task metadata; presence does not by itself establish continuity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,5 +93,69 @@ impl Record {
     #[must_use]
     pub const fn kind(self) -> Event {
         self.event
+    }
+}
+
+impl fmt::Display for TaskIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Idle { cpu } => write!(formatter, "idle(cpu={cpu})"),
+            Self::Thread {
+                tid,
+                tgid: Some(tgid),
+                ..
+            } => write!(formatter, "tid={tid} tgid={tgid}"),
+            Self::Thread {
+                tid, tgid: None, ..
+            } => write!(formatter, "tid={tid}"),
+        }
+    }
+}
+
+impl fmt::Display for WakeKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Wakeup => "wakeup",
+            Self::WakeupNew => "wakeup_new",
+            Self::Waking => "waking",
+        })
+    }
+}
+
+impl fmt::Display for Event {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Switch {
+                prev,
+                next,
+                prev_state,
+            } => write!(
+                formatter,
+                "switch prev=({prev}) next=({next}) prev_state={prev_state}"
+            ),
+            Self::Wake {
+                task,
+                target_cpu,
+                kind,
+            } => write!(formatter, "{kind} task=({task}) target_cpu={target_cpu}"),
+            Self::Fork { parent, child } => {
+                write!(formatter, "fork parent=({parent}) child=({child})")
+            }
+            Self::Exit { task } => write!(formatter, "exit task=({task})"),
+        }
+    }
+}
+
+impl fmt::Display for Record {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "t={} cpu={} seq={} epoch={} {}",
+            self.time_ns(),
+            self.cpu(),
+            self.sequence(),
+            self.session_epoch(),
+            self.kind(),
+        )
     }
 }

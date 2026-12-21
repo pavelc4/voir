@@ -49,7 +49,8 @@ pub const STAT_MAP_FAILED: usize = 6;
 pub const STAT_FILTERED: usize = 7;
 pub const STAT_COUNT: usize = 8;
 
-/// `SCHED_GUARD` holds the active kind (zero when idle), then rejections by incoming kind.
+/// Guard slots stored after the stats counters in the per-CPU `SCHED_STATS` array.
+/// Slot zero holds the active hook kind (zero when idle), then rejections by incoming kind.
 pub const HOOK_COUNT: usize = KIND_EXIT as usize;
 /// Rejected wake counts by enclosing kind, indexed by `kind - 1` in each group.
 pub const GUARD_WAKE_TARGET: usize = 1 + HOOK_COUNT;
@@ -58,6 +59,8 @@ pub const GUARD_WAKE_UNKNOWN: usize = GUARD_WAKE_OTHER + HOOK_COUNT;
 /// `sched_waking` uses its own slots so it cannot alias an interrupted `sched_wakeup`.
 pub const GUARD_WAKE_STRIDE: usize = 3 * HOOK_COUNT;
 pub const GUARD_COUNT: usize = GUARD_WAKE_TARGET + 2 * GUARD_WAKE_STRIDE;
+/// Combined per-CPU `SCHED_STATS` layout: stats counters followed by guard slots.
+pub const PER_CPU_STATE_COUNT: usize = STAT_COUNT + GUARD_COUNT;
 
 /// Loader-validated `task_struct` offsets in the `.data.offsets` section.
 pub const TASK_PID: usize = 0;

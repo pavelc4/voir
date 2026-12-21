@@ -16,10 +16,10 @@ use aya_ebpf::{
     programs::RawTracePointContext,
 };
 use voir_wire::{
-    EXIT_SIZE, ExitRecord, FORK_SIZE, ForkRecord, GUARD_COUNT, GUARD_WAKE_OTHER, GUARD_WAKE_STRIDE,
+    EXIT_SIZE, ExitRecord, FORK_SIZE, ForkRecord, GUARD_WAKE_OTHER, GUARD_WAKE_STRIDE,
     GUARD_WAKE_TARGET, GUARD_WAKE_UNKNOWN, HOOK_COUNT, Header, KIND_EXIT, KIND_FORK, KIND_SWITCH,
-    KIND_WAKEUP, KIND_WAKEUP_NEW, KIND_WAKING, STAT_ATTEMPTED, STAT_COUNT, STAT_FILTERED,
-    STAT_IDENTITY_FAILED, STAT_INVALID_FIELDS, STAT_MAP_FAILED, STAT_READ_FAILED,
+    KIND_WAKEUP, KIND_WAKEUP_NEW, KIND_WAKING, PER_CPU_STATE_COUNT, STAT_ATTEMPTED, STAT_COUNT,
+    STAT_FILTERED, STAT_IDENTITY_FAILED, STAT_INVALID_FIELDS, STAT_MAP_FAILED, STAT_READ_FAILED,
     STAT_RESERVATION_FAILED, STAT_SUBMITTED, SWITCH_SIZE, SwitchRecord, TASK_CPU, TASK_EXIT_STATE,
     TASK_GROUP_LEADER, TASK_OFFSET_COUNT, TASK_PID, TASK_START, TASK_TGID, Task, WAKE_SIZE,
     WakeRecord, reported_switch_state,
@@ -28,10 +28,7 @@ use voir_wire::{
 type Stats = [u64; STAT_COUNT];
 
 #[map]
-static SCHED_STATS: PerCpuArray<[u64; STAT_COUNT]> = PerCpuArray::with_max_entries(1, 0);
-
-#[map]
-static SCHED_GUARD: PerCpuArray<[u64; GUARD_COUNT]> = PerCpuArray::with_max_entries(1, 0);
+static SCHED_STATS: PerCpuArray<[u64; PER_CPU_STATE_COUNT]> = PerCpuArray::with_max_entries(1, 0);
 
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(2 * 1024 * 1024, 0);
@@ -90,9 +87,10 @@ impl Drop for StatsGuard {
 }
 
 fn stats(kind: u16, wakeup: Option<(u64, u32)>) -> Option<StatsGuard> {
-    let pointer = SCHED_STATS.get_ptr_mut(0)?;
-    let guard = SCHED_GUARD.get_ptr_mut(0)?.cast::<u64>();
-    // SAFETY: Aligned map slots remain live; migration is disabled by the raw tracepoint wrapper.
+    let base = SCHED_STATS.get_ptr_mut(0)?.cast::<u64>();
+    // SAFETY: The per-CPU slot has STAT_COUNT + GUARD_COUNT u64 elements.
+    let guard = unsafe { base.add(STAT_COUNT) };
+    // SAFETY: Aligned map slot remains live; migration is disabled by the raw tracepoint wrapper.
     let outer = unsafe { read_volatile(guard) };
     if outer != 0 {
         let outer_index = match outer {
@@ -133,9 +131,10 @@ fn stats(kind: u16, wakeup: Option<(u64, u32)>) -> Option<StatsGuard> {
     unsafe { write_volatile(guard, u64::from(kind)) };
     compiler_fence(Ordering::Acquire);
     // SAFETY: CPU migration is disabled; the guard excludes interrupting hooks until Drop.
+    // The stats slice [0..STAT_COUNT] is disjoint from the guard slots [STAT_COUNT..].
     Some(StatsGuard {
         active: guard,
-        value: unsafe { &mut *pointer },
+        value: unsafe { &mut *base.cast::<Stats>() },
     })
 }
 

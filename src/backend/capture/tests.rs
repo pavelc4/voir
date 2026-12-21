@@ -3,13 +3,14 @@ use crate::backend::probe_tests::{
     assert_lifetime, check_accounting, descriptors, ring_mappings, workload,
 };
 use crate::observation::{Event, WakeKind};
+use std::io;
 use std::{
     error::Error,
     os::fd::AsRawFd,
     thread,
     time::{Duration, Instant},
 };
-use voir_wire::STAT_COUNT;
+use voir_wire::{PER_CPU_STATE_COUNT, STAT_COUNT};
 
 use crate::session::CapturePump;
 
@@ -396,12 +397,12 @@ fn wake_while_fork_guard_is_held(mut capture: Capture) -> Result<Health, Box<dyn
     use aya::maps::PerCpuValues;
 
     let anchor = confirm_anchor(&capture.bpf, &capture.target)?;
-    let mut guards = PerCpuArray::<_, [u64; GUARD_COUNT]>::try_from(
-        capture.bpf.map_mut("SCHED_GUARD").unwrap(),
+    let mut guards = PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
+        capture.bpf.map_mut("SCHED_STATS").unwrap(),
     )?;
     let mut held = guards.get(&0, 0)?.to_vec();
     for guard in &mut held {
-        guard[0] = u64::from(voir_wire::KIND_FORK);
+        guard[STAT_COUNT] = u64::from(voir_wire::KIND_FORK);
     }
     guards.set(0, PerCpuValues::try_from(held)?, 0)?;
     capture.attach("voir_sched_wakeup", "sched_wakeup")?;
@@ -411,13 +412,13 @@ fn wake_while_fork_guard_is_held(mut capture: Capture) -> Result<Health, Box<dyn
     capture.stop()?;
     assert_eq!(confirm_anchor(&capture.bpf, &capture.target)?, anchor);
 
-    let mut guards = PerCpuArray::<_, [u64; GUARD_COUNT]>::try_from(
-        capture.bpf.map_mut("SCHED_GUARD").unwrap(),
+    let mut guards = PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
+        capture.bpf.map_mut("SCHED_STATS").unwrap(),
     )?;
     let mut released = guards.get(&0, 0)?.to_vec();
     for guard in &mut released {
-        assert_eq!(guard[0], u64::from(voir_wire::KIND_FORK));
-        guard[0] = 0;
+        assert_eq!(guard[STAT_COUNT], u64::from(voir_wire::KIND_FORK));
+        guard[STAT_COUNT] = 0;
     }
     guards.set(0, PerCpuValues::try_from(released)?, 0)?;
     assert_eq!(
@@ -579,7 +580,7 @@ fn dropping_live_capture_detaches_and_missing_health_maps_return_typed_errors()
     let baseline = descriptors()?;
     let mappings = ring_mappings()?;
     let mut capture = Capture::open(&config()?, epoch())?;
-    let stats = PerCpuArray::<_, [u64; STAT_COUNT]>::try_from(
+    let stats = PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
         capture.bpf.take_map("SCHED_STATS").unwrap(),
     )?;
     let error = capture.health().unwrap_err();

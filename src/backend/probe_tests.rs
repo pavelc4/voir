@@ -5,8 +5,9 @@ use aya::{
 };
 use std::{collections::BTreeSet, error::Error, fs, thread, time::Duration};
 use voir_wire::{
-    STAT_ATTEMPTED, STAT_COUNT, STAT_FILTERED, STAT_IDENTITY_FAILED, STAT_INVALID_FIELDS,
-    STAT_MAP_FAILED, STAT_READ_FAILED, STAT_RESERVATION_FAILED, STAT_SUBMITTED, TASK_OFFSET_COUNT,
+    PER_CPU_STATE_COUNT, STAT_ATTEMPTED, STAT_COUNT, STAT_FILTERED, STAT_IDENTITY_FAILED,
+    STAT_INVALID_FIELDS, STAT_MAP_FAILED, STAT_READ_FAILED, STAT_RESERVATION_FAILED,
+    STAT_SUBMITTED, TASK_OFFSET_COUNT,
 };
 
 use crate::observation::{Event, Record, TaskIdentity};
@@ -81,11 +82,13 @@ fn detach_all(bpf: &mut Ebpf, links: Vec<RawTracePointLinkId>) -> Result<(), Box
 }
 
 fn counters(bpf: &Ebpf) -> Result<Vec<Stats>, Box<dyn Error>> {
-    Ok(
-        PerCpuArray::<_, Stats>::try_from(bpf.map("SCHED_STATS").ok_or("missing counters")?)?
-            .get(&0, 0)?
-            .to_vec(),
-    )
+    Ok(PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
+        bpf.map("SCHED_STATS").ok_or("missing counters")?,
+    )?
+    .get(&0, 0)?
+    .iter()
+    .map(|slot| slot[..STAT_COUNT].try_into().unwrap())
+    .collect())
 }
 
 fn take_ring(bpf: &mut Ebpf) -> Result<RingBuf<MapData>, Box<dyn Error>> {
@@ -275,7 +278,7 @@ fn dropping_an_attached_probe_detaches_and_failed_attachment_releases_descriptor
     let ring = take_ring(&mut bpf)?;
     enable(&mut bpf)?;
     attach_all(&mut bpf)?;
-    let counter: PerCpuArray<_, Stats> =
+    let counter: PerCpuArray<_, [u64; PER_CPU_STATE_COUNT]> =
         PerCpuArray::try_from(bpf.take_map("SCHED_STATS").ok_or("missing counters")?)?;
     drop(bpf);
     let detached = counter.get(&0, 0)?;
@@ -412,13 +415,12 @@ fn sequence_exhaustion_stops_capture_without_zero_or_repeated_sequences()
     let mut bpf = load_probe(4096)?;
     let mut ring = take_ring(&mut bpf)?;
     let cpu_count = counters(&bpf)?.len();
-    let mut initial = [0; STAT_COUNT];
+    let mut initial = [0; PER_CPU_STATE_COUNT];
     initial[STAT_ATTEMPTED] = u64::MAX - 1;
-    PerCpuArray::<_, Stats>::try_from(bpf.map_mut("SCHED_STATS").ok_or("missing counters")?)?.set(
-        0,
-        PerCpuValues::try_from(vec![initial; cpu_count])?,
-        0,
-    )?;
+    PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
+        bpf.map_mut("SCHED_STATS").ok_or("missing counters")?,
+    )?
+    .set(0, PerCpuValues::try_from(vec![initial; cpu_count])?, 0)?;
     enable(&mut bpf)?;
     let link = attach(&mut bpf)?;
     for _ in 0..20 {

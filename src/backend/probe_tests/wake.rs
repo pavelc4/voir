@@ -279,11 +279,15 @@ fn wake_payload_failures_consume_sequences_and_recover_after_reconfiguration()
         "wake payload failure/recovery: decoded={}, per_cpu={stats:?}",
         records.len()
     );
-    let guards = PerCpuArray::<_, [u64; GUARD_COUNT]>::try_from(
-        bpf.map("SCHED_GUARD").ok_or("missing guard")?,
+    let guards = PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
+        bpf.map("SCHED_STATS").ok_or("missing stats")?,
     )?
     .get(&0, 0)?;
-    assert!(guards.iter().all(|cpu| *cpu == [0; GUARD_COUNT]));
+    assert!(
+        guards
+            .iter()
+            .all(|cpu| cpu[STAT_COUNT..] == [0; GUARD_COUNT])
+    );
     drop(ring);
     drop(bpf);
     assert_eq!(descriptors()?, baseline);
@@ -299,36 +303,42 @@ fn reentry_is_counted_before_aliasing_stats_and_capture_resumes_when_released()
     let mut bpf = load_probe(2 * 1024 * 1024)?;
     let mut ring = take_ring(&mut bpf)?;
     let cpus = counters(&bpf)?.len();
-    let mut initial = [0; GUARD_COUNT];
-    initial[0] = 1;
-    PerCpuArray::<_, [u64; GUARD_COUNT]>::try_from(
-        bpf.map_mut("SCHED_GUARD").ok_or("missing guard")?,
+    let mut initial = [0; PER_CPU_STATE_COUNT];
+    initial[STAT_COUNT] = 1;
+    PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
+        bpf.map_mut("SCHED_STATS").ok_or("missing stats")?,
     )?
     .set(0, PerCpuValues::try_from(vec![initial; cpus])?, 0)?;
     enable(&mut bpf)?;
     let links = attach_all(&mut bpf)?;
     thread::spawn(workload).join().unwrap();
     detach_all(&mut bpf, links)?;
-    let rejected = PerCpuArray::<_, [u64; GUARD_COUNT]>::try_from(
-        bpf.map("SCHED_GUARD").ok_or("missing guard")?,
+    let rejected = PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
+        bpf.map("SCHED_STATS").ok_or("missing stats")?,
     )?
     .get(&0, 0)?;
-    assert!(rejected.iter().all(|cpu| cpu[0] == 1));
+    assert!(rejected.iter().all(|cpu| cpu[STAT_COUNT] == 1));
     for kind in 1..=voir_wire::HOOK_COUNT {
         assert!(
-            rejected.iter().any(|cpu| cpu[kind] > 0),
+            rejected.iter().any(|cpu| cpu[STAT_COUNT + kind] > 0),
             "hook kind {kind} never rejected"
         );
     }
-    let stats = PerCpuArray::<_, Stats>::try_from(bpf.map("SCHED_STATS").ok_or("missing stats")?)?
-        .get(&0, 0)?;
-    assert!(stats.iter().all(|cpu| *cpu == [0; STAT_COUNT]));
+    assert!(
+        rejected
+            .iter()
+            .all(|cpu| cpu[..STAT_COUNT] == [0; STAT_COUNT])
+    );
     assert!(ring.next().is_none());
     println!("injected reentry: per_cpu={:?}", *rejected);
-    PerCpuArray::<_, [u64; GUARD_COUNT]>::try_from(
-        bpf.map_mut("SCHED_GUARD").ok_or("missing guard")?,
+    PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
+        bpf.map_mut("SCHED_STATS").ok_or("missing stats")?,
     )?
-    .set(0, PerCpuValues::try_from(vec![[0; GUARD_COUNT]; cpus])?, 0)?;
+    .set(
+        0,
+        PerCpuValues::try_from(vec![[0; PER_CPU_STATE_COUNT]; cpus])?,
+        0,
+    )?;
     let links = attach_all(&mut bpf)?;
     thread::spawn(workload).join().unwrap();
     detach_all(&mut bpf, links)?;

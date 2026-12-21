@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{self, Read},
+    io::Read,
     num::{NonZeroU64, NonZeroUsize},
     os::fd::{AsFd, BorrowedFd},
 };
@@ -11,8 +11,8 @@ use aya::{
     programs::{RawTracePoint, raw_trace_point::RawTracePointLinkId},
 };
 use voir_wire::{
-    GUARD_COUNT, GUARD_WAKE_OTHER, GUARD_WAKE_STRIDE, GUARD_WAKE_TARGET, GUARD_WAKE_UNKNOWN,
-    STAT_COUNT, TASK_OFFSET_COUNT,
+    GUARD_WAKE_OTHER, GUARD_WAKE_STRIDE, GUARD_WAKE_TARGET, GUARD_WAKE_UNKNOWN,
+    PER_CPU_STATE_COUNT, STAT_COUNT, TASK_OFFSET_COUNT,
 };
 
 use super::{capabilities, reader::Reader};
@@ -327,34 +327,18 @@ impl Capture {
 
     pub(crate) fn health(&self) -> Result<Health, BackendError> {
         let operation = Operation::Health("SCHED_STATS");
-        let stats = PerCpuArray::<_, [u64; STAT_COUNT]>::try_from(
+        let states = PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
             self.bpf
                 .map("SCHED_STATS")
                 .ok_or_else(|| missing(operation, "SCHED_STATS"))?,
         )
         .and_then(|map| map.get(&0, 0))
         .map_err(|error| BackendError::new(operation, error))?;
-        let operation = Operation::Health("SCHED_GUARD");
-        let guards = PerCpuArray::<_, [u64; GUARD_COUNT]>::try_from(
-            self.bpf
-                .map("SCHED_GUARD")
-                .ok_or_else(|| missing(operation, "SCHED_GUARD"))?,
-        )
-        .and_then(|map| map.get(&0, 0))
-        .map_err(|error| BackendError::new(operation, error))?;
-        if stats.len() != guards.len() {
-            return Err(BackendError::new(
-                operation,
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "counter and guard CPU counts differ",
-                ),
-            ));
-        }
-        let per_cpu = stats
+        let per_cpu = states
             .iter()
-            .zip(guards.iter())
-            .map(|(stats, guard)| {
+            .map(|slot| {
+                let counters = &slot[..STAT_COUNT];
+                let guard = &slot[STAT_COUNT..];
                 let wakes = |offset: usize| {
                     std::array::from_fn(|index| RejectedWakeups {
                         target: guard[offset + GUARD_WAKE_TARGET + index],
@@ -363,7 +347,7 @@ impl Capture {
                     })
                 };
                 CpuHealth {
-                    counters: *stats,
+                    counters: counters.try_into().expect("stats slice matches STAT_COUNT"),
                     rejected_reentry: std::array::from_fn(|index| guard[index + 1]),
                     wakeups: wakes(0),
                     wakings: wakes(GUARD_WAKE_STRIDE),

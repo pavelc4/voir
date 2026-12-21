@@ -231,6 +231,9 @@ fn consumer_can_open_stop_drain_query_and_close_a_session() -> Result<(), Box<dy
     assert!(!quality.has_loss_or_error());
     assert!(quality.to_string().contains("integrity=finalized"));
     assert!(events[0].to_string().contains("seq="));
+    let summaries: Vec<voir::TaskSummary> = measured.summarize();
+    assert!(!summaries.is_empty());
+    assert!(summaries.iter().all(|s| s.observed_ns() > 0));
 
     session.close()?;
     Ok(())

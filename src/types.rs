@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fmt,
     num::{NonZeroU32, NonZeroU64},
 };
@@ -44,6 +45,94 @@ pub struct Snapshot {
     pub retained_from_ns: u64,
     pub intervals: Vec<TaskInterval>,
     pub quality: Quality,
+}
+
+impl Snapshot {
+    /// Aggregates interval durations per task lifetime in `(epoch, tid, incarnation)` order.
+    ///
+    /// Gaps outside `self.intervals` are excluded and remain unknown.
+    #[must_use]
+    pub fn summarize(&self) -> Vec<TaskSummary> {
+        let mut by_key = BTreeMap::<(u64, u32, u64), TaskSummary>::new();
+        for interval in &self.intervals {
+            let key = interval.key();
+            let order = (key.session_epoch(), key.tid(), key.incarnation());
+            let entry = by_key.entry(order).or_insert(TaskSummary {
+                key,
+                scheduled_ns: 0,
+                runnable_ns: 0,
+                sleeping_ns: 0,
+                stopped_ns: 0,
+                unknown_ns: 0,
+                has_provisional: false,
+            });
+            let duration = interval.duration_ns();
+            match interval.state() {
+                SchedulerState::Scheduled { .. } => {
+                    entry.scheduled_ns = entry.scheduled_ns.saturating_add(duration);
+                }
+                SchedulerState::Runnable => {
+                    entry.runnable_ns = entry.runnable_ns.saturating_add(duration);
+                }
+                SchedulerState::SleepingOrBlocked { .. } => {
+                    entry.sleeping_ns = entry.sleeping_ns.saturating_add(duration);
+                }
+                SchedulerState::StoppedOrOther { .. } => {
+                    entry.stopped_ns = entry.stopped_ns.saturating_add(duration);
+                }
+                SchedulerState::Unknown => {
+                    entry.unknown_ns = entry.unknown_ns.saturating_add(duration);
+                }
+            }
+            entry.has_provisional |= interval.is_provisional();
+        }
+        by_key.into_values().collect()
+    }
+}
+
+/// Per-lifetime totals aggregated from a [`Snapshot`]'s intervals.
+///
+/// Gaps outside the snapshot's intervals are not included and remain unknown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TaskSummary {
+    pub key: TaskKey,
+    pub scheduled_ns: u64,
+    pub runnable_ns: u64,
+    pub sleeping_ns: u64,
+    pub stopped_ns: u64,
+    pub unknown_ns: u64,
+    pub has_provisional: bool,
+}
+
+impl TaskSummary {
+    /// Returns the total duration covered by intervals for this lifetime.
+    #[must_use]
+    pub const fn observed_ns(&self) -> u64 {
+        self.scheduled_ns
+            .saturating_add(self.runnable_ns)
+            .saturating_add(self.sleeping_ns)
+            .saturating_add(self.stopped_ns)
+            .saturating_add(self.unknown_ns)
+    }
+}
+
+impl fmt::Display for TaskSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} scheduled={}ns runnable={}ns sleeping={}ns stopped={}ns unknown={}ns",
+            self.key,
+            self.scheduled_ns,
+            self.runnable_ns,
+            self.sleeping_ns,
+            self.stopped_ns,
+            self.unknown_ns,
+        )?;
+        if self.has_provisional {
+            formatter.write_str(" provisional")?;
+        }
+        Ok(())
+    }
 }
 
 /// Scheduler classification for one observed task interval.

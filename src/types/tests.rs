@@ -57,3 +57,81 @@ fn interval_reports_duration_and_formats_provisional_marker() {
         "epoch=3 tid=42 inc=2 [100, 350) scheduled(cpu=5) provisional"
     );
 }
+
+#[test]
+fn snapshot_summarizes_per_lifetime_in_deterministic_order() {
+    let key_a = TaskKey {
+        epoch: NonZeroU64::new(1).unwrap(),
+        tid: NonZeroU32::new(10).unwrap(),
+        incarnation: NonZeroU64::new(1).unwrap(),
+    };
+    let key_b = TaskKey {
+        epoch: NonZeroU64::new(1).unwrap(),
+        tid: NonZeroU32::new(20).unwrap(),
+        incarnation: NonZeroU64::new(2).unwrap(),
+    };
+    let make = |key, start_ns, end_ns, state, provisional| TaskInterval {
+        key,
+        interval: scheduler::Interval {
+            start_ns,
+            end_ns,
+            state,
+            provisional,
+        },
+    };
+    let snapshot = Snapshot {
+        window: 0..1_000,
+        retained_from_ns: 0,
+        intervals: vec![
+            make(key_b, 100, 300, SchedulerState::Runnable, false),
+            make(key_a, 0, 50, SchedulerState::Scheduled { cpu: 1 }, false),
+            make(
+                key_a,
+                50,
+                150,
+                SchedulerState::SleepingOrBlocked { reported_state: 1 },
+                false,
+            ),
+            make(
+                key_a,
+                150,
+                200,
+                SchedulerState::StoppedOrOther { reported_state: 4 },
+                true,
+            ),
+            make(key_a, 200, 225, SchedulerState::Unknown, false),
+        ],
+        quality: Quality {
+            integrity: Integrity::Live,
+            attempted: 5,
+            submitted: 5,
+            ring_losses: 0,
+            read_failures: 0,
+            map_failures: 0,
+            invalid_fields: 0,
+            identity_failures: 0,
+            decoder_errors: 0,
+            rejected_reentry: 0,
+            pending_records: 0,
+            unresolved_samples: 0,
+            vanished: 0,
+        },
+    };
+    let summaries = snapshot.summarize();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].key, key_a);
+    assert_eq!(summaries[0].scheduled_ns, 50);
+    assert_eq!(summaries[0].runnable_ns, 0);
+    assert_eq!(summaries[0].sleeping_ns, 100);
+    assert_eq!(summaries[0].stopped_ns, 50);
+    assert_eq!(summaries[0].unknown_ns, 25);
+    assert_eq!(summaries[0].observed_ns(), 225);
+    assert!(summaries[0].has_provisional);
+    assert_eq!(
+        summaries[0].to_string(),
+        "epoch=1 tid=10 inc=1 scheduled=50ns runnable=0ns sleeping=100ns stopped=50ns unknown=25ns provisional"
+    );
+    assert_eq!(summaries[1].key, key_b);
+    assert_eq!(summaries[1].runnable_ns, 200);
+    assert!(!summaries[1].has_provisional);
+}

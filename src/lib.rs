@@ -40,7 +40,7 @@ pub use error::Error;
 pub use observation::{Event as EventKind, Record as Event, TaskIdentity, WakeKind};
 pub use session::{SessionConfig, Target};
 pub use support::check_support;
-pub use types::{Integrity, Quality, SchedulerState, Snapshot, TaskInterval, TaskKey};
+pub use types::{Integrity, Quality, SchedulerState, Snapshot, TaskInterval, TaskKey, TaskSummary};
 
 #[cfg(all(
     feature = "ebpf",

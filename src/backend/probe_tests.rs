@@ -12,7 +12,7 @@ use voir_wire::{
 use crate::observation::{Event, Record, TaskIdentity};
 
 mod wake;
-use super::capture::HOOKS;
+use super::capture::{EPOCH_MAP, HOOKS, OFFSET_MAP, TGID_MAP};
 
 const EPOCH: u64 = 0x1234_5678;
 type Stats = [u64; STAT_COUNT];
@@ -45,8 +45,7 @@ fn load_probe(ring_bytes: u32) -> Result<Ebpf, Box<dyn Error>> {
 }
 
 fn enable(bpf: &mut Ebpf) -> Result<(), Box<dyn Error>> {
-    Array::<_, u64>::try_from(bpf.map_mut("SESSION_EPOCH").ok_or("missing epoch")?)?
-        .set(0, &EPOCH, 0)?;
+    Array::<_, u64>::try_from(bpf.map_mut(EPOCH_MAP).ok_or("missing epoch")?)?.set(0, &EPOCH, 0)?;
     Ok(())
 }
 
@@ -305,8 +304,7 @@ fn no_target_disables_every_hook_even_with_an_enabled_epoch() -> Result<(), Box<
     let mappings = ring_mappings()?;
     let mut bpf = load_probe(4096)?;
     let mut ring = take_ring(&mut bpf)?;
-    Array::<_, u32>::try_from(bpf.map_mut("TARGET_TGID").ok_or("missing target")?)?
-        .set(0, &0, 0)?;
+    Array::<_, u32>::try_from(bpf.map_mut(TGID_MAP).ok_or("missing target")?)?.set(0, &0, 0)?;
     enable(&mut bpf)?;
     attach_all(&mut bpf)?;
     thread::spawn(workload).join().unwrap();
@@ -324,6 +322,51 @@ fn no_target_disables_every_hook_even_with_an_enabled_epoch() -> Result<(), Box<
 }
 
 #[test]
+fn early_filter_distinguishes_foreign_tasks_from_unreadable_tgids() -> Result<(), Box<dyn Error>> {
+    let baseline = descriptors()?;
+    for (name, event) in [HOOKS[0], HOOKS[3], HOOKS[5]] {
+        for field in [voir_wire::TASK_PID, voir_wire::TASK_TGID] {
+            let mut bpf = load_probe(4096)?;
+            let mut ring = take_ring(&mut bpf)?;
+            Array::<_, u32>::try_from(bpf.map_mut(TGID_MAP).ok_or("missing target")?)?.set(
+                0,
+                &u32::MAX,
+                0,
+            )?;
+            let mut offsets = Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
+                bpf.map_mut(OFFSET_MAP).ok_or("missing offsets")?,
+            )?;
+            let mut invalid = offsets.get(&0, 0)?;
+            invalid[field] = u64::MAX;
+            offsets.set(0, &invalid, 0)?;
+            enable(&mut bpf)?;
+            let probe: &mut RawTracePoint =
+                bpf.program_mut(name).ok_or("missing probe")?.try_into()?;
+            let link = probe.attach(event)?;
+            thread::sleep(Duration::from_millis(20));
+            probe.detach(link)?;
+
+            let stats = counters(&bpf)?;
+            let failed = field == voir_wire::TASK_TGID;
+            assert_eq!(
+                stats.iter().any(|cpu| cpu[STAT_IDENTITY_FAILED] > 0),
+                failed,
+                "{name}"
+            );
+            assert_eq!(
+                stats.iter().any(|cpu| cpu[STAT_FILTERED] > 0),
+                !failed,
+                "{name}"
+            );
+            assert!(stats.iter().all(|cpu| cpu[STAT_ATTEMPTED] == 0));
+            assert!(ring.next().is_none());
+        }
+    }
+    assert_eq!(descriptors()?, baseline);
+    Ok(())
+}
+
+#[test]
 fn failed_kernel_identity_reads_are_visible_without_selecting_an_unverified_target()
 -> Result<(), Box<dyn Error>> {
     let baseline = descriptors()?;
@@ -331,7 +374,7 @@ fn failed_kernel_identity_reads_are_visible_without_selecting_an_unverified_targ
     let mut bpf = load_probe(4096)?;
     let mut ring = take_ring(&mut bpf)?;
     let mut offsets = Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
-        bpf.map_mut("TASK_OFFSETS").ok_or("missing offsets")?,
+        bpf.map_mut(OFFSET_MAP).ok_or("missing offsets")?,
     )?;
     let mut invalid = offsets.get(&0, 0)?;
     // Fault injection: a boot timestamp cannot be a valid kernel group-leader pointer.
@@ -600,8 +643,7 @@ fn target_death_stops_delivery_while_other_processes_keep_running() -> Result<()
         .arg("0.2")
         .spawn()?;
     let pid = child.id();
-    Array::<_, u32>::try_from(bpf.map_mut("TARGET_TGID").ok_or("missing target")?)?
-        .set(0, &pid, 0)?;
+    Array::<_, u32>::try_from(bpf.map_mut(TGID_MAP).ok_or("missing target")?)?.set(0, &pid, 0)?;
     let config = crate::SessionConfig::new(crate::Target::process(i32::try_from(pid)?)?);
     let target = super::capture::target(&config)?;
     Array::<_, [u64; 2]>::try_from(

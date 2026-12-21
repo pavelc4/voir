@@ -27,6 +27,10 @@ use crate::{
     session::bootstrap::{self, Process},
 };
 
+pub(super) const EPOCH_MAP: &str = ".data.epoch";
+pub(super) const TGID_MAP: &str = ".data.tgid";
+pub(super) const OFFSET_MAP: &str = ".data.offsets";
+
 pub(super) const HOOKS: [(&str, &str); 6] = [
     ("voir_sched_switch", "sched_switch"),
     ("voir_sched_fork", "sched_process_fork"),
@@ -72,15 +76,15 @@ pub(super) fn prepare(config: &SessionConfig, target: &Process) -> Result<Ebpf, 
     let mut bpf = load_object(super::PROBE_OBJECT, config.ring_buffer_bytes())?;
     let operation = Operation::Configure("TASK_OFFSETS");
     Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
-        bpf.map_mut("TASK_OFFSETS")
-            .ok_or_else(|| missing(operation, "TASK_OFFSETS"))?,
+        bpf.map_mut(OFFSET_MAP)
+            .ok_or_else(|| missing(operation, OFFSET_MAP))?,
     )
     .and_then(|mut map| map.set(0, &offsets, 0))
     .map_err(|error| BackendError::new(operation, error))?;
     let operation = Operation::Configure("TARGET_TGID");
     Array::<_, u32>::try_from(
-        bpf.map_mut("TARGET_TGID")
-            .ok_or_else(|| missing(operation, "TARGET_TGID"))?,
+        bpf.map_mut(TGID_MAP)
+            .ok_or_else(|| missing(operation, TGID_MAP))?,
     )
     .and_then(|mut map| map.set(0, &config.target().pid().unsigned_abs(), 0))
     .map_err(|error| BackendError::new(operation, error))?;
@@ -247,8 +251,8 @@ impl Capture {
         let operation = Operation::Configure("SESSION_EPOCH");
         Array::<_, u64>::try_from(
             self.bpf
-                .map_mut("SESSION_EPOCH")
-                .ok_or_else(|| missing(operation, "SESSION_EPOCH"))?,
+                .map_mut(EPOCH_MAP)
+                .ok_or_else(|| missing(operation, EPOCH_MAP))?,
         )
         .and_then(|mut map| map.set(0, &epoch, 0))
         .map_err(|error| BackendError::new(operation, error))

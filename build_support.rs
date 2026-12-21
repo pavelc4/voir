@@ -109,6 +109,16 @@ pub fn validate_object(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
         section.name()?;
         section.data()?;
     }
+    for (name, size) in [(".data.epoch", 8), (".data.tgid", 4), (".data.offsets", 48)] {
+        let mut sections = file.sections().filter(|s| s.name() == Ok(name));
+        let section = sections
+            .next()
+            .ok_or_else(|| format!("missing {name} section"))?;
+        let data = section.data()?;
+        if sections.next().is_some() || data.len() != size || data.iter().any(|&byte| byte != 0) {
+            return Err(format!("expected one zeroed {size}-byte {name} section").into());
+        }
+    }
     for (section_name, program) in PROGRAMS {
         let section = file
             .section_by_name(section_name)

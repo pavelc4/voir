@@ -59,7 +59,7 @@ pub const GUARD_WAKE_UNKNOWN: usize = GUARD_WAKE_OTHER + HOOK_COUNT;
 pub const GUARD_WAKE_STRIDE: usize = 3 * HOOK_COUNT;
 pub const GUARD_COUNT: usize = GUARD_WAKE_TARGET + 2 * GUARD_WAKE_STRIDE;
 
-/// Loader-validated `task_struct` offsets in the `TASK_OFFSETS` map.
+/// Loader-validated `task_struct` offsets in the `.data.offsets` section.
 pub const TASK_PID: usize = 0;
 pub const TASK_TGID: usize = 1;
 pub const TASK_START: usize = 2;

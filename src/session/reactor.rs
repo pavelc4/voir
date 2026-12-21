@@ -87,6 +87,29 @@ impl Reactor {
     pub(crate) fn poll_until(&mut self, deadline: Option<Instant>) -> io::Result<&Events> {
         wait_until(deadline, |timeout| {
             self.events.clear();
+            // Mio rounds positive epoll timeouts up to milliseconds. Wait on the
+            // same selector for shorter deadlines, then let Mio consume readiness.
+            if let Some(t) = timeout.filter(|t| !t.is_zero() && t.as_millis() == 0) {
+                let mut fd = libc::pollfd {
+                    fd: self.poll.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: t.subsec_nanos().into(),
+                };
+                // SAFETY: ppoll borrows one writable pollfd and the timeout for this call only.
+                match unsafe { libc::ppoll(&raw mut fd, 1, &raw const ts, std::ptr::null()) } {
+                    -1 => return Err(io::Error::last_os_error()),
+                    0 => return Ok(()),
+                    _ => {
+                        return self
+                            .poll
+                            .poll(&mut self.events, Some(std::time::Duration::ZERO));
+                    }
+                }
+            }
             self.poll.poll(&mut self.events, timeout)
         })?;
         Ok(&self.events)
@@ -337,6 +360,24 @@ mod tests {
                 .poll_token_until(Some(Instant::now() + Duration::from_secs(1)), Token(0))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn submillisecond_wait_returns_readiness_then_expires_without_stale_events() {
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let mut reactor = Reactor::new(1.try_into().unwrap()).unwrap();
+        reactor.register(reader.as_fd(), Token(7)).unwrap();
+        writer.write_all(b"a").unwrap();
+        let delay = Duration::from_micros(500);
+        assert!(
+            reactor
+                .poll_token_until(Some(Instant::now() + delay), Token(7))
+                .unwrap()
+        );
+        reader.read_exact(&mut [0]).unwrap();
+        let deadline = Instant::now() + delay;
+        assert!(reactor.poll_until(Some(deadline)).unwrap().is_empty());
+        assert!(Instant::now() >= deadline);
     }
 
     #[test]

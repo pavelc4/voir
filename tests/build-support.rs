@@ -10,6 +10,14 @@ use support::{BuildMode, nested_command, select_mode, validate_object};
 
 fn fixture(architecture: Architecture, endian: Endianness, code: &[u8], symbol: bool) -> Vec<u8> {
     let mut object = Object::new(BinaryFormat::Elf, architecture, endian);
+    for (name, size) in [
+        (".data.epoch", 8),
+        (".data.tgid", 4),
+        (".data.offsets", 8 * voir_wire::TASK_OFFSET_COUNT),
+    ] {
+        let section = object.add_section(Vec::new(), name.as_bytes().to_vec(), SectionKind::Data);
+        object.append_section_data(section, &vec![0; size], 8);
+    }
     for (name, program) in support::PROGRAMS {
         let section = object.add_section(Vec::new(), name.as_bytes().to_vec(), SectionKind::Text);
         object.append_section_data(section, code, 8);
@@ -98,11 +106,12 @@ fn wrong_machine_endian_kind_or_missing_program_is_rejected() {
 }
 
 #[test]
-fn a_bundle_missing_any_required_hook_is_rejected() {
+fn a_bundle_missing_a_required_hook_or_configuration_section_is_rejected() {
     let bytes = fixture(Architecture::Bpf, Endianness::Little, CODE, true);
     for name in support::PROGRAMS
         .into_iter()
         .flat_map(|(section, symbol)| [section, symbol])
+        .chain([".data.epoch", ".data.tgid", ".data.offsets"])
     {
         let mut incomplete = bytes.clone();
         let terminated = format!("{name}\0");
@@ -118,6 +127,23 @@ fn a_bundle_missing_any_required_hook_is_rejected() {
                 .contains(name)
         );
     }
+}
+
+#[test]
+fn a_bundle_cannot_enable_capture_before_activation() {
+    use object::{Object as _, ObjectSection as _};
+
+    let mut bytes = fixture(Architecture::Bpf, Endianness::Little, CODE, true);
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    let epoch = file.section_by_name(".data.epoch").unwrap();
+    let (offset, _) = epoch.file_range().unwrap();
+    bytes[usize::try_from(offset).unwrap()] = 1;
+    assert!(
+        validate_object(&bytes)
+            .unwrap_err()
+            .to_string()
+            .contains(".data.epoch")
+    );
 }
 
 #[test]

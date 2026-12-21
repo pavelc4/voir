@@ -211,7 +211,7 @@ fn wake_payload_failures_consume_sequences_and_recover_after_reconfiguration()
     let mut bpf = load_probe(2 * 1024 * 1024)?;
     let mut ring = take_ring(&mut bpf)?;
     let valid = Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
-        bpf.map("TASK_OFFSETS").ok_or("missing offsets")?,
+        bpf.map(OFFSET_MAP).ok_or("missing offsets")?,
     )?
     .get(&0, 0)?;
     enable(&mut bpf)?;
@@ -224,7 +224,7 @@ fn wake_payload_failures_consume_sequences_and_recover_after_reconfiguration()
         let mut invalid = valid;
         invalid[TASK_CPU] = offset;
         Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
-            bpf.map_mut("TASK_OFFSETS").ok_or("missing offsets")?,
+            bpf.map_mut(OFFSET_MAP).ok_or("missing offsets")?,
         )?
         .set(0, &invalid, 0)?;
         let links = attach_all(&mut bpf)?;
@@ -240,7 +240,7 @@ fn wake_payload_failures_consume_sequences_and_recover_after_reconfiguration()
             .any(|record| matches!(record.event, Event::Wake { .. }))
     );
     Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
-        bpf.map_mut("TASK_OFFSETS").ok_or("missing offsets")?,
+        bpf.map_mut(OFFSET_MAP).ok_or("missing offsets")?,
     )?
     .set(0, &valid, 0)?;
     let links = attach_all(&mut bpf)?;

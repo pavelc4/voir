@@ -34,16 +34,22 @@ after either changes. Scheduler is the only implemented collector.
 The internal Android backend loads switch, wakeup, wakeup-new, waking, fork,
 and exit probes into a bounded ring buffer. It checks the Linux 6.6 adapter,
 ring/page compatibility, switch format, all six raw prototypes, and consumed
-task fields against device BTF. It enables capture after every hook is attached.
-Native tests exercise this production path. The public Mio session remains pending.
+task fields against device BTF. It indexes type offsets and follows the switch
+prototype to the kernel's `task_struct`. The probes read the epoch, target TGID
+and task offsets directly from BPF data sections. The build checks that each
+section has the expected size and starts at zero. The loader enables capture
+by setting the epoch after all six hooks attach.
+Switch and wake probes check TGIDs before reading full task identities. A failed
+TGID read counts as an identity failure.
 
 One caller owns the backend, ring mapping, maps, and links. Draining has an
 explicit record budget and passes validated records or typed errors directly
 to the caller. A budget exhausted result requests continuation without claiming
 that another record exists. The backend adds no event queue, thread, or executor.
-It lends its ring descriptor for later polling integration. Backend errors retain
-their operation and original source; they remain internal until the session API
-is implemented.
+`Session::poll_live` waits for ring readiness through Mio and releases ordered
+events after a 200 µs reorder allowance. For deadlines under a millisecond,
+`ppoll` waits on Mio's epoll descriptor to avoid rounding the timeout up to 1 ms.
+The caller's polling cadence and scheduling delays also affect delivery time.
 
 Wake records preserve their hook kind and `task_cpu` independently of the source
 CPU. Waking happens before CPU selection, so its reported CPU can change before
@@ -53,8 +59,8 @@ identity or IRQ/softirq context and do not establish a relationship to a waker.
 
 The internal `voir-wire` workspace crate defines version-one little-endian
 scheduler/lifecycle records. A private decoder validates their bytes before
-constructing observation values. Wire types and decoded records are not public
-`voir` APIs. Records preserve source monotonic time, CPU, attempt sequence, epoch,
+constructing observation values. `SessionTurn::events()` exposes the normalized
+events. Records preserve source monotonic time, CPU, attempt sequence, epoch,
 and task TID/TGID/boot-time birth metadata. Idle remains scoped to its source CPU.
 
 The backend opens and retains the target's `/proc` directory before loading,
@@ -79,9 +85,8 @@ with overall enumeration bounds and a count of threads that vanished. The thread
 limit bounds directory entries examined, including vanished entries; exceeding it
 fails startup and releases the capture resources. Snapshot identities do not
 establish scheduler state or an atomic view. The private identity owner retains
-the sample's tick range and read time as metadata. Full snapshot reconciliation
-and periodic target checks belong to the future session; the internal backend
-provides an explicit target check now.
+the sample's tick range and read time as metadata. The session checks the target
+again during polling and reports unresolved samples in `Quality`.
 
 The private portable reducer reconstructs one exact thread lifetime from ordered,
 validated records. Initial time stays unknown; wakeups establish runnable time,
@@ -114,10 +119,8 @@ to two closed intervals in participant order after all slots accept it. Capacity
 identity, ordering, or scheduler errors invalidate the whole registry and clear
 active reducers, returning no partial result. Queries then fail explicitly.
 The registry retains its generation counters and allocation until drop. It
-stores no interval history and requires ordered, loss-free input. Full snapshot
-reconciliation, ordering/loss recovery, retained history, and live Session
-integration remain pending. Registry work per record scales with its slot count;
-sustained throughput and Android memory overhead have not been measured.
+requires ordered, loss-free input. The session bounds both the reorder queue and
+retained history. Registry work per record scales with its slot count.
 
 Per-CPU counters distinguish submitted records, reservation failures, field-read
 failures, and invalid fields. Sequences advance after target selection and before
@@ -140,8 +143,7 @@ See the wire crate's rustdoc for field and clock semantics.
 
 The default `ebpf` feature prepares an object only for little-endian Android
 arm64 consumers. Host builds and `--no-default-features` skip the kernel build.
-Aya and BTF parsing are optional runtime dependencies for this Android backend;
-host and portable builds have only `voir-wire` as a normal dependency.
+The Android backend uses Aya to load probes. Voir reads the kernel's BTF directly.
 In a checkout, root `build.rs` invokes the separate `ebpf/` workspace with its
 own lockfile and `nightly-2026-11-16`, strips inherited userspace build settings,
 and builds offline into `OUT_DIR/bpf-target`. Install the prerequisites and fetch

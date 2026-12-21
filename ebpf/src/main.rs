@@ -8,6 +8,7 @@ use core::{
 };
 
 use aya_ebpf::{
+    Global,
     bindings::BPF_NOEXIST,
     helpers::{bpf_get_smp_processor_id, bpf_ktime_get_ns, bpf_probe_read_kernel},
     macros::{map, raw_tracepoint},
@@ -25,7 +26,6 @@ use voir_wire::{
 };
 
 type Stats = [u64; STAT_COUNT];
-type Offsets = [u64; TASK_OFFSET_COUNT];
 
 #[map]
 static SCHED_STATS: PerCpuArray<[u64; STAT_COUNT]> = PerCpuArray::with_max_entries(1, 0);
@@ -36,25 +36,30 @@ static SCHED_GUARD: PerCpuArray<[u64; GUARD_COUNT]> = PerCpuArray::with_max_entr
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(2 * 1024 * 1024, 0);
 
-#[map]
-static SESSION_EPOCH: Array<u64> = Array::with_max_entries(1, 0);
+// Aya maps each section directly, avoiding three lookups on every system event.
+// SAFETY: Only the aligned u64 epoch changes while the hooks are attached.
+#[unsafe(link_section = ".data.epoch")]
+static SESSION_EPOCH: Global<u64> = Global::new(0);
 
-#[map]
-static TARGET_TGID: Array<u32> = Array::with_max_entries(1, 0);
+// SAFETY: The loader writes one u32 before attachment.
+#[unsafe(link_section = ".data.tgid")]
+static TARGET_TGID: Global<u32> = Global::new(0);
 
 #[map]
 static TARGET_START_RANGE: Array<[u64; 2]> = Array::with_max_entries(1, 0);
 
-#[map]
-static TASK_OFFSETS: Array<Offsets> = Array::with_max_entries(1, 0);
+// SAFETY: The loader writes the BTF-validated u64 array before attachment.
+#[unsafe(link_section = ".data.offsets")]
+static TASK_OFFSETS: [Global<u64>; TASK_OFFSET_COUNT] =
+    [const { Global::new(0) }; TASK_OFFSET_COUNT];
 
 #[map]
 static TARGET_START: HashMap<u32, u64> = HashMap::with_max_entries(1, 0);
 
-fn configuration() -> Option<(u64, u32, Offsets)> {
-    let epoch = SESSION_EPOCH.get(0).copied().filter(|value| *value != 0)?;
-    let tgid = TARGET_TGID.get(0).copied().filter(|value| *value != 0)?;
-    Some((epoch, tgid, *TASK_OFFSETS.get(0)?))
+fn configuration() -> Option<(u64, u32)> {
+    let epoch = SESSION_EPOCH.load();
+    let tgid = TARGET_TGID.load();
+    (epoch != 0 && tgid != 0).then_some((epoch, tgid))
 }
 
 struct StatsGuard {
@@ -84,7 +89,7 @@ impl Drop for StatsGuard {
     }
 }
 
-fn stats(kind: u16, wakeup: Option<(u64, u32, &Offsets)>) -> Option<StatsGuard> {
+fn stats(kind: u16, wakeup: Option<(u64, u32)>) -> Option<StatsGuard> {
     let pointer = SCHED_STATS.get_ptr_mut(0)?;
     let guard = SCHED_GUARD.get_ptr_mut(0)?.cast::<u64>();
     // SAFETY: Aligned map slots remain live; migration is disabled by the raw tracepoint wrapper.
@@ -105,8 +110,7 @@ fn stats(kind: u16, wakeup: Option<(u64, u32, &Offsets)>) -> Option<StatsGuard> 
             } else {
                 0
             };
-            let relation =
-                wakeup.and_then(|(task, target, offsets)| wakeup_target(task, target, offsets));
+            let relation = wakeup.and_then(|(task, target)| wakeup_target(task, target));
             let base = match relation {
                 Some(true) => GUARD_WAKE_TARGET,
                 Some(false) => GUARD_WAKE_OTHER,
@@ -141,13 +145,17 @@ fn read<T: Copy>(task: u64, offset: u64) -> Result<T, ()> {
     unsafe { bpf_probe_read_kernel(address as *const T).map_err(|_| ()) }
 }
 
-fn identity(pointer: u64, offsets: &Offsets) -> Result<Task, ()> {
-    let tid: i32 = read(pointer, offsets[TASK_PID])?;
-    let process_id: i32 = read(pointer, offsets[TASK_TGID])?;
+fn identity(pointer: u64) -> Result<Task, ()> {
+    let process_id: i32 = read(pointer, TASK_OFFSETS[TASK_TGID].load())?;
+    task_identity(pointer, process_id)
+}
+
+fn task_identity(pointer: u64, process_id: i32) -> Result<Task, ()> {
+    let tid: i32 = read(pointer, TASK_OFFSETS[TASK_PID].load())?;
     if tid == 0 {
         return Ok(Task::unverified(0));
     }
-    let start_boottime_ns: u64 = read(pointer, offsets[TASK_START])?;
+    let start_boottime_ns: u64 = read(pointer, TASK_OFFSETS[TASK_START].load())?;
     if tid < 0 || process_id <= 0 || start_boottime_ns == 0 {
         return Err(());
     }
@@ -158,23 +166,23 @@ fn identity(pointer: u64, offsets: &Offsets) -> Result<Task, ()> {
     })
 }
 
-fn leader_start(pointer: u64, offsets: &Offsets) -> Option<u64> {
-    let leader = read::<u64>(pointer, offsets[TASK_GROUP_LEADER]).ok()?;
-    read::<u64>(leader, offsets[TASK_START])
+fn leader_start(pointer: u64) -> Option<u64> {
+    let leader = read::<u64>(pointer, TASK_OFFSETS[TASK_GROUP_LEADER].load()).ok()?;
+    read::<u64>(leader, TASK_OFFSETS[TASK_START].load())
         .ok()
         .filter(|start| *start != 0)
 }
 
 // A rejected hook may consult an existing anchor, but must never establish one.
-fn wakeup_target(pointer: u64, target: u32, offsets: &Offsets) -> Option<bool> {
-    let task = identity(pointer, offsets).ok()?;
+fn wakeup_target(pointer: u64, target: u32) -> Option<bool> {
+    let task = identity(pointer).ok()?;
     if task.tgid == 0 {
         return None;
     }
     if task.tgid != target {
         return Some(false);
     }
-    let start = leader_start(pointer, offsets)?;
+    let start = leader_start(pointer)?;
     let range = TARGET_START_RANGE.get(0)?;
     if start < range[0] || start >= range[1] {
         return Some(false);
@@ -183,22 +191,11 @@ fn wakeup_target(pointer: u64, target: u32, offsets: &Offsets) -> Option<bool> {
     unsafe { TARGET_START.get(&0) }.map(|recorded| *recorded == start)
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "LLVM argument promotion exceeds BPF's five-register ABI unless this helper is inlined"
-)]
-#[inline(always)]
-fn selected(
-    pointer: u64,
-    task_tgid: u32,
-    target: u32,
-    offsets: &Offsets,
-    stats: &mut Stats,
-) -> bool {
+fn selected(pointer: u64, task_tgid: u32, target: u32, stats: &mut Stats) -> bool {
     if task_tgid != target {
         return false;
     }
-    let Some(start) = leader_start(pointer, offsets) else {
+    let Some(start) = leader_start(pointer) else {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return false;
     };
@@ -251,24 +248,41 @@ fn submit<T: 'static>(record: T, stats: &mut Stats) {
     reason = "Aya constructs the tracepoint context by value"
 )]
 pub fn voir_sched_switch(context: RawTracePointContext) -> u32 {
-    let Some((epoch, target, offsets)) = configuration() else {
+    let Some((epoch, target)) = configuration() else {
         return 0;
     };
     let Some(mut stats) = stats(KIND_SWITCH, None) else {
         return 0;
     };
-    let time = clock();
     let prev_pointer = context.arg::<u64>(1);
     let next_pointer = context.arg::<u64>(2);
-    let (Ok(prev), Ok(next)) = (
-        identity(prev_pointer, &offsets),
-        identity(next_pointer, &offsets),
+    // Most switches are unrelated. Read both full identities only for candidate pairs.
+    let tgid_offset = TASK_OFFSETS[TASK_TGID].load();
+    let (Ok(prev_tgid), Ok(next_tgid)) = (
+        read::<i32>(prev_pointer, tgid_offset),
+        read::<i32>(next_pointer, tgid_offset),
     ) else {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(prev_pointer, prev.tgid, target, &offsets, &mut stats)
-        && !selected(next_pointer, next.tgid, target, &offsets, &mut stats)
+    if prev_tgid >= 0
+        && next_tgid >= 0
+        && prev_tgid.unsigned_abs() != target
+        && next_tgid.unsigned_abs() != target
+    {
+        stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
+        return 0;
+    }
+    let time = clock();
+    let (Ok(prev), Ok(next)) = (
+        task_identity(prev_pointer, prev_tgid),
+        task_identity(next_pointer, next_tgid),
+    ) else {
+        stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
+        return 0;
+    };
+    if !selected(prev_pointer, prev.tgid, target, &mut stats)
+        && !selected(next_pointer, next.tgid, target, &mut stats)
     {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
@@ -276,7 +290,7 @@ pub fn voir_sched_switch(context: RawTracePointContext) -> u32 {
     let Some(header) = header(KIND_SWITCH, SWITCH_SIZE, epoch, time, &mut stats) else {
         return 0;
     };
-    let Ok(exit_state) = read::<u32>(prev_pointer, offsets[TASK_EXIT_STATE]) else {
+    let Ok(exit_state) = read::<u32>(prev_pointer, TASK_OFFSETS[TASK_EXIT_STATE].load()) else {
         stats[STAT_READ_FAILED] += 1;
         return 0;
     };
@@ -302,7 +316,7 @@ pub fn voir_sched_switch(context: RawTracePointContext) -> u32 {
     reason = "Aya constructs the context by value"
 )]
 pub fn voir_sched_fork(context: RawTracePointContext) -> u32 {
-    let Some((epoch, target, offsets)) = configuration() else {
+    let Some((epoch, target)) = configuration() else {
         return 0;
     };
     let Some(mut stats) = stats(KIND_FORK, None) else {
@@ -311,15 +325,12 @@ pub fn voir_sched_fork(context: RawTracePointContext) -> u32 {
     let time = clock();
     let parent_pointer = context.arg::<u64>(0);
     let child_pointer = context.arg::<u64>(1);
-    let (Ok(parent), Ok(child)) = (
-        identity(parent_pointer, &offsets),
-        identity(child_pointer, &offsets),
-    ) else {
+    let (Ok(parent), Ok(child)) = (identity(parent_pointer), identity(child_pointer)) else {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(parent_pointer, parent.tgid, target, &offsets, &mut stats)
-        && !selected(child_pointer, child.tgid, target, &offsets, &mut stats)
+    if !selected(parent_pointer, parent.tgid, target, &mut stats)
+        && !selected(child_pointer, child.tgid, target, &mut stats)
     {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
@@ -343,7 +354,7 @@ pub fn voir_sched_fork(context: RawTracePointContext) -> u32 {
     reason = "Aya constructs the context by value"
 )]
 pub fn voir_sched_exit(context: RawTracePointContext) -> u32 {
-    let Some((epoch, target, offsets)) = configuration() else {
+    let Some((epoch, target)) = configuration() else {
         return 0;
     };
     let Some(mut stats) = stats(KIND_EXIT, None) else {
@@ -351,11 +362,11 @@ pub fn voir_sched_exit(context: RawTracePointContext) -> u32 {
     };
     let time = clock();
     let pointer = context.arg::<u64>(0);
-    let Ok(task) = identity(pointer, &offsets) else {
+    let Ok(task) = identity(pointer) else {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(pointer, task.tgid, target, &offsets, &mut stats) {
+    if !selected(pointer, task.tgid, target, &mut stats) {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
     }
@@ -366,26 +377,34 @@ pub fn voir_sched_exit(context: RawTracePointContext) -> u32 {
 }
 
 fn wake(context: &RawTracePointContext, kind: u16) -> u32 {
-    let Some((epoch, target, offsets)) = configuration() else {
+    let Some((epoch, target)) = configuration() else {
         return 0;
     };
     let pointer = context.arg::<u64>(0);
-    let Some(mut stats) = stats(kind, Some((pointer, target, &offsets))) else {
+    let Some(mut stats) = stats(kind, Some((pointer, target))) else {
         return 0;
     };
-    let time = clock();
-    let Ok(task) = identity(pointer, &offsets) else {
+    let Ok(tgid) = read::<i32>(pointer, TASK_OFFSETS[TASK_TGID].load()) else {
         stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
         return 0;
     };
-    if !selected(pointer, task.tgid, target, &offsets, &mut stats) {
+    if tgid > 0 && tgid.unsigned_abs() != target {
+        stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
+        return 0;
+    }
+    let time = clock();
+    let Ok(task) = task_identity(pointer, tgid) else {
+        stats[STAT_IDENTITY_FAILED] = stats[STAT_IDENTITY_FAILED].saturating_add(1);
+        return 0;
+    };
+    if !selected(pointer, task.tgid, target, &mut stats) {
         stats[STAT_FILTERED] = stats[STAT_FILTERED].saturating_add(1);
         return 0;
     }
     let Some(header) = header(kind, WAKE_SIZE, epoch, time, &mut stats) else {
         return 0;
     };
-    let Ok(target_cpu) = read::<u32>(pointer, offsets[TASK_CPU]) else {
+    let Ok(target_cpu) = read::<u32>(pointer, TASK_OFFSETS[TASK_CPU].load()) else {
         stats[STAT_READ_FAILED] += 1;
         return 0;
     };

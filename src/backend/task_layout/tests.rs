@@ -113,6 +113,43 @@ fn task_fields_and_raw_hook_prototypes_are_checked_together() {
 }
 
 #[test]
+fn reject_bad_type_boundaries_and_references() {
+    let bytes = fixture(1, 0, false, 4);
+    let type_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    for (offset, value) in [
+        (12, type_len - 4),
+        (16, type_len - 4),
+        (28, 31 << 24),
+        (28, 1 << 24 | 1),
+        (24 + 4 * 16 + 12 + 8, u32::MAX),
+        (24 + 4 * 16 + 12 + 4, 8 << 24),
+    ] {
+        let mut malformed = bytes.clone();
+        malformed[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        assert!(
+            validate(&malformed).is_err(),
+            "offset {offset}, value {value}"
+        );
+    }
+}
+
+#[test]
+fn qualified_pid_type_must_resolve_to_a_whole_signed_integer() {
+    let mut bytes = fixture(27, 0, false, 4);
+    let type_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let end = 24 + usize::try_from(type_len).unwrap();
+    bytes.splice(
+        end..end,
+        [0u32, 10 << 24, 1].into_iter().flat_map(u32::to_le_bytes),
+    );
+    bytes[12..16].copy_from_slice(&(type_len + 12).to_le_bytes());
+    bytes[16..20].copy_from_slice(&(type_len + 12).to_le_bytes());
+    assert_eq!(validate(&bytes).unwrap(), [0, 4, 8, 16, 24, 40]);
+    bytes[end + 8..end + 12].copy_from_slice(&27u32.to_le_bytes());
+    assert!(validate(&bytes).is_err());
+}
+
+#[test]
 fn duplicate_struct_names_do_not_override_the_type_used_by_hooks() {
     let mut bytes = fixture(1, 0, false, 4);
     let type_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap());

@@ -1,13 +1,12 @@
 use std::{error::Error, fmt};
 
-use btfparse::{Offset, Readable, TypeInformation, TypeVariant};
 use voir_wire::{
     TASK_CPU, TASK_EXIT_STATE, TASK_GROUP_LEADER, TASK_OFFSET_COUNT, TASK_PID, TASK_START,
     TASK_TGID,
 };
 
 #[derive(Debug)]
-struct UnsupportedBtf(&'static str);
+pub(super) struct UnsupportedBtf(&'static str);
 
 impl fmt::Display for UnsupportedBtf {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -17,220 +16,230 @@ impl fmt::Display for UnsupportedBtf {
 
 impl Error for UnsupportedBtf {}
 
-#[derive(Debug)]
-struct InvalidBtf(btfparse::Error);
+type Result<T> = std::result::Result<T, UnsupportedBtf>;
 
-impl fmt::Display for InvalidBtf {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "invalid BTF {:?}: {}",
-            self.0.kind(),
-            self.0.message()
-        )
-    }
+fn word(bytes: &[u8], offset: usize) -> Result<u32> {
+    bytes
+        .get(offset..offset + 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or(UnsupportedBtf("truncated word"))
 }
 
-impl Error for InvalidBtf {}
-
-struct Bytes<'a>(&'a [u8]);
-
-impl Readable for Bytes<'_> {
-    fn read(&self, offset: u64, buffer: &mut [u8]) -> btfparse::Result<()> {
-        let bytes = usize::try_from(offset)
-            .ok()
-            .and_then(|start| {
-                start
-                    .checked_add(buffer.len())
-                    .and_then(|end| self.0.get(start..end))
-            })
-            .ok_or_else(|| {
-                btfparse::Error::new(btfparse::ErrorKind::InvalidOffset, "BTF read outside input")
-            })?;
-        buffer.copy_from_slice(bytes);
-        Ok(())
-    }
-}
-
-fn resolve(info: &TypeInformation, mut id: u32) -> Result<(u32, &TypeVariant), UnsupportedBtf> {
-    for _ in 0..32 {
-        if id == 0 {
-            return Ok((0, &TypeVariant::Void));
-        }
-        let ty = info
-            .get()
-            .get(&id)
-            .ok_or(UnsupportedBtf("type reference"))?;
-        id = match ty {
-            TypeVariant::Typedef(ty) => *ty.tid(),
-            TypeVariant::Const(ty) => *ty.tid(),
-            TypeVariant::Volatile(ty) => *ty.tid(),
-            TypeVariant::Restrict(ty) => *ty.tid(),
-            TypeVariant::TypeTag(ty) => *ty.tid(),
-            _ => return Ok((id, ty)),
-        };
-    }
-    Err(UnsupportedBtf("cyclic or deep type reference"))
-}
-
-fn integer(info: &TypeInformation, id: u32, size: usize, signed: bool, boolean: bool) -> bool {
-    matches!(resolve(info, id), Ok((_, TypeVariant::Int(ty)))
-        if *ty.size() == size && *ty.bits() == size * 8 && *ty.offset() == 0
-        && *ty.signed() == signed && *ty.boolean() == boolean && !*ty.char())
-}
-
-fn points_to(info: &TypeInformation, id: u32, target: u32) -> bool {
-    matches!(resolve(info, id), Ok((_, TypeVariant::Ptr(ty)))
-        if resolve(info, *ty.tid()).is_ok_and(|(id, _)| id == target))
+// Keep one offset per type. Materializing all of vmlinux's names and members
+// costs tens of MiB even though the six hooks reach only a handful of types.
+struct Btf<'a> {
+    types: &'a [u8],
+    strings: &'a [u8],
+    offsets: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
-enum Parameter {
-    Task,
-    Boolean,
-    State,
+struct Type<'a> {
+    id: u32,
+    name: u32,
+    kind: u32,
+    value: u32,
+    payload: &'a [u8],
 }
 
-fn trace_prototype<'a>(
-    info: &'a TypeInformation,
-    name: &'static str,
-) -> Result<&'a btfparse::FuncProto, UnsupportedBtf> {
-    let id = info.id_of(name).ok_or(UnsupportedBtf(name))?;
-    let (_, TypeVariant::Ptr(pointer)) = resolve(info, id)? else {
-        return Err(UnsupportedBtf(name));
-    };
-    let (_, TypeVariant::FuncProto(proto)) = resolve(info, *pointer.tid())? else {
-        return Err(UnsupportedBtf(name));
-    };
-    Ok(proto)
-}
-
-fn prototype(
-    info: &TypeInformation,
-    name: &'static str,
-    task: u32,
-    parameters: &[Parameter],
-) -> Result<(), UnsupportedBtf> {
-    let proto = trace_prototype(info, name)?;
-    let params = proto.parameter_list();
-    // btf_trace_* includes the callback's data argument, absent from raw args[].
-    if *proto.return_tid() != 0
-        || params.len() != parameters.len() + 1
-        || !points_to(info, params[0].tid(), 0)
-    {
-        return Err(UnsupportedBtf(name));
-    }
-    for (param, expected) in params[1..].iter().zip(parameters) {
-        let valid = match expected {
-            Parameter::Task => points_to(info, param.tid(), task),
-            Parameter::Boolean => integer(info, param.tid(), 1, false, true),
-            Parameter::State => integer(info, param.tid(), 4, false, false),
+impl<'a> Btf<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self> {
+        if bytes.get(..4) != Some(&[0x9f, 0xeb, 1, 0]) || bytes.len() > 64 * 1024 * 1024 {
+            return Err(UnsupportedBtf("little-endian BTF v1 header/size"));
+        }
+        let header = word(bytes, 4)?;
+        let section = |at| {
+            let start = header
+                .checked_add(word(bytes, at)?)
+                .ok_or(UnsupportedBtf("section offset"))?;
+            let end = start
+                .checked_add(word(bytes, at + 4)?)
+                .ok_or(UnsupportedBtf("section length"))?;
+            bytes
+                .get(start as usize..end as usize)
+                .ok_or(UnsupportedBtf("section bounds"))
         };
-        if !valid {
+        let types = section(8)?;
+        let strings = section(16)?;
+        if header < 24
+            || word(bytes, 8)? + word(bytes, 12)? > word(bytes, 16)?
+            || strings.first() != Some(&0)
+            || strings.last() != Some(&0)
+        {
+            return Err(UnsupportedBtf("type/string sections"));
+        }
+
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact((types.len() / 12).min(0x000f_ffff))
+            .map_err(|_| UnsupportedBtf("type index allocation"))?;
+        let mut pos = 0;
+        while pos < types.len() {
+            let info = word(types, pos + 4)?;
+            let kind = (info >> 24) & 31;
+            let count = (info & 0xffff) as usize;
+            if offsets.len() == 0x000f_ffff
+                || info & 0x60ff_0000 != 0
+                || word(types, pos)? as usize >= strings.len()
+                || (info >> 31 != 0 && !matches!(kind, 4..=7 | 19))
+            {
+                return Err(UnsupportedBtf("type header"));
+            }
+            // Payload sizes from linux/btf.h, including kinds skipped during resolution.
+            let extra = match kind {
+                1 | 14 | 17 if count == 0 => 4,
+                3 if count == 0 => 12,
+                4 | 5 | 15 | 19 => 12 * count,
+                6 | 13 => 8 * count,
+                2 | 7..=11 | 16 | 18 if count == 0 => 0,
+                12 if count <= 2 => 0,
+                _ => return Err(UnsupportedBtf("type kind or length")),
+            };
+            offsets.push(u32::try_from(pos).map_err(|_| UnsupportedBtf("type offset"))?);
+            pos += 12 + extra;
+        }
+        if pos != types.len() {
+            return Err(UnsupportedBtf("truncated type"));
+        }
+        Ok(Self {
+            types,
+            strings,
+            offsets,
+        })
+    }
+
+    fn named(&self, offset: u32, name: &str) -> bool {
+        self.strings
+            .get(offset as usize..)
+            .and_then(|s| s.strip_prefix(name.as_bytes()))
+            .is_some_and(|tail| tail.first() == Some(&0))
+    }
+
+    fn resolve(&self, mut id: u32) -> Result<Type<'a>> {
+        for _ in 0..32 {
+            if id == 0 {
+                return Ok(Type {
+                    id,
+                    name: 0,
+                    kind: 0,
+                    value: 0,
+                    payload: &[],
+                });
+            }
+            let index = id as usize - 1;
+            let start = *self
+                .offsets
+                .get(index)
+                .ok_or(UnsupportedBtf("type reference"))? as usize;
+            let end = self
+                .offsets
+                .get(index + 1)
+                .map_or(self.types.len(), |&n| n as usize);
+            let kind = (word(self.types, start + 4)? >> 24) & 31;
+            let value = word(self.types, start + 8)?;
+            if matches!(kind, 8..=11 | 18) {
+                id = value;
+            } else {
+                return Ok(Type {
+                    id,
+                    name: word(self.types, start)?,
+                    kind,
+                    value,
+                    payload: &self.types[start + 12..end],
+                });
+            }
+        }
+        Err(UnsupportedBtf("cyclic or deep type reference"))
+    }
+
+    fn pointee(&self, id: u32) -> Result<Type<'a>> {
+        let pointer = self.resolve(id)?;
+        if pointer.kind != 2 {
+            return Err(UnsupportedBtf("pointer type"));
+        }
+        self.resolve(pointer.value)
+    }
+
+    fn prototype(&self, name: &'static str) -> Result<&'a [u8]> {
+        let mut found = None;
+        for &offset in &self.offsets {
+            let pos = offset as usize;
+            if word(self.types, pos + 4)? == 8 << 24 && self.named(word(self.types, pos)?, name) {
+                let proto = self.pointee(word(self.types, pos + 8)?)?;
+                // btf_trace_* includes the callback's data argument, absent from raw args[].
+                if found.is_some()
+                    || proto.kind != 13
+                    || proto.value != 0
+                    || self.pointee(word(proto.payload, 4)?)?.id != 0
+                {
+                    return Err(UnsupportedBtf(name));
+                }
+                found = Some(&proto.payload[8..]);
+            }
+        }
+        found.ok_or(UnsupportedBtf(name))
+    }
+
+    fn member(&self, owner: Type<'a>, name: &'static str) -> Result<(Type<'a>, u32)> {
+        let mut found = None;
+        for field in owner.payload.as_chunks::<12>().0 {
+            if self.named(word(field, 0)?, name) {
+                let ty = self.resolve(word(field, 4)?)?;
+                let bits = word(field, 8)?;
+                let offset = bits / 8;
+                let size = if ty.kind == 2 { 8 } else { ty.value };
+                if found.is_some()
+                    || bits & 0xff00_0007 != 0
+                    || offset.checked_add(size).is_none_or(|end| end > owner.value)
+                {
+                    return Err(UnsupportedBtf(name));
+                }
+                found = Some((ty, offset));
+            }
+        }
+        found.ok_or(UnsupportedBtf(name))
+    }
+}
+
+fn integer(ty: Type<'_>, size: u32, encoding: u32) -> bool {
+    ty.kind == 1
+        && ty.value == size
+        && word(ty.payload, 0).is_ok_and(|bits| bits == (encoding << 24) | (size * 8))
+}
+
+pub(super) fn validate(bytes: &[u8]) -> Result<[u64; TASK_OFFSET_COUNT]> {
+    let btf = Btf::parse(bytes)?;
+    let switch = btf.prototype("btf_trace_sched_switch")?;
+    // Several structs can share this name. Follow the actual switch prev argument.
+    let task = btf.pointee(word(switch, 12)?)?;
+    if task.kind != 4
+        || !btf.named(task.name, "task_struct")
+        || switch.len() != 32
+        || !integer(btf.resolve(word(switch, 4)?)?, 1, 4)
+        || btf.pointee(word(switch, 20)?)?.id != task.id
+        || !integer(btf.resolve(word(switch, 28)?)?, 4, 0)
+    {
+        return Err(UnsupportedBtf("switch prototype"));
+    }
+    for (name, count) in [
+        ("btf_trace_sched_process_fork", 2),
+        ("btf_trace_sched_process_exit", 1),
+        ("btf_trace_sched_wakeup", 1),
+        ("btf_trace_sched_wakeup_new", 1),
+        ("btf_trace_sched_waking", 1),
+    ] {
+        let params = btf.prototype(name)?;
+        if params.len() != count * 8 {
             return Err(UnsupportedBtf(name));
         }
+        for param in params.as_chunks::<8>().0 {
+            if btf.pointee(word(param, 4)?)?.id != task.id {
+                return Err(UnsupportedBtf(name));
+            }
+        }
     }
-    Ok(())
-}
 
-fn wake_cpu_offset(
-    info: &TypeInformation,
-    task: &btfparse::Struct,
-) -> Result<u64, Box<dyn Error + Send + Sync>> {
-    // arm64 Linux 6.6 task_cpu(p) reads p->thread_info.cpu, including at sched_waking.
-    let mut members = task
-        .member_list()
-        .iter()
-        .filter(|field| field.name().as_deref() == Some("thread_info"));
-    let field = members.next().ok_or(UnsupportedBtf("thread_info"))?;
-    let Offset::ByteOffset(base) = field.offset() else {
-        return Err(UnsupportedBtf("thread_info offset").into());
-    };
-    let (_, TypeVariant::Struct(thread_info)) = resolve(info, field.tid())? else {
-        return Err(UnsupportedBtf("thread_info type").into());
-    };
-    if members.next().is_some()
-        || thread_info.name().as_deref() != Some("thread_info")
-        || usize::try_from(base)?
-            .checked_add(*thread_info.size())
-            .is_none_or(|end| end > *task.size())
-    {
-        return Err(UnsupportedBtf("thread_info bounds/type").into());
-    }
-    let mut members = thread_info
-        .member_list()
-        .iter()
-        .filter(|field| field.name().as_deref() == Some("cpu"));
-    let cpu = members.next().ok_or(UnsupportedBtf("thread_info.cpu"))?;
-    let Offset::ByteOffset(offset) = cpu.offset() else {
-        return Err(UnsupportedBtf("thread_info.cpu offset").into());
-    };
-    let offset = u64::from(offset);
-    let combined = u64::from(base)
-        .checked_add(offset)
-        .ok_or(UnsupportedBtf("CPU offset overflow"))?;
-    if members.next().is_some()
-        || !integer(info, cpu.tid(), 4, false, false)
-        || combined % 4 != 0
-        || offset
-            .checked_add(4)
-            .is_none_or(|end| end > u64::try_from(*thread_info.size()).unwrap_or(0))
-    {
-        return Err(UnsupportedBtf("thread_info.cpu bounds/type").into());
-    }
-    Ok(combined)
-}
-
-fn parse(bytes: &[u8]) -> Result<TypeInformation, Box<dyn Error + Send + Sync>> {
-    if bytes.get(..4) != Some(&[0x9f, 0xeb, 1, 0]) || bytes.len() > 64 * 1024 * 1024 {
-        return Err(UnsupportedBtf("little-endian BTF v1 header/size").into());
-    }
-    let words: Option<Vec<u32>> = (4..24)
-        .step_by(4)
-        .map(|offset| {
-            bytes
-                .get(offset..offset + 4)?
-                .try_into()
-                .ok()
-                .map(u32::from_le_bytes)
-        })
-        .collect();
-    let words = words.ok_or(UnsupportedBtf("truncated header"))?;
-    let header = words[0];
-    if header < 24
-        || [(words[1], words[2]), (words[3], words[4])]
-            .iter()
-            .any(|(offset, len)| {
-                header
-                    .checked_add(*offset)
-                    .and_then(|start| start.checked_add(*len))
-                    .is_none_or(|end| u64::from(end) > u64::try_from(bytes.len()).unwrap_or(0))
-            })
-    {
-        return Err(UnsupportedBtf("type/string section bounds").into());
-    }
-    Ok(TypeInformation::new(&Bytes(bytes)).map_err(InvalidBtf)?)
-}
-
-pub(super) fn validate(
-    bytes: &[u8],
-) -> Result<[u64; TASK_OFFSET_COUNT], Box<dyn Error + Send + Sync>> {
-    let info = parse(bytes)?;
-    let switch = trace_prototype(&info, "btf_trace_sched_switch")?;
-    let params = switch.parameter_list();
-    let prev = params
-        .get(2)
-        .ok_or(UnsupportedBtf("switch prev argument"))?;
-    let (_, TypeVariant::Ptr(pointer)) = resolve(&info, prev.tid())? else {
-        return Err(UnsupportedBtf("switch prev pointer").into());
-    };
-    // BTF can contain several task_struct types; follow the actual hook's reference.
-    let (task_id, TypeVariant::Struct(task)) = resolve(&info, *pointer.tid())? else {
-        return Err(UnsupportedBtf("task_struct").into());
-    };
-    if task.name().as_deref() != Some("task_struct") {
-        return Err(UnsupportedBtf("switch task type name").into());
-    }
     let mut offsets = [0; TASK_OFFSET_COUNT];
     for (name, index, size, signed) in [
         ("pid", TASK_PID, 4, true),
@@ -239,56 +248,29 @@ pub(super) fn validate(
         ("group_leader", TASK_GROUP_LEADER, 8, false),
         ("exit_state", TASK_EXIT_STATE, 4, true),
     ] {
-        let mut members = task
-            .member_list()
-            .iter()
-            .filter(|field| field.name().as_deref() == Some(name));
-        let field = members.next().ok_or(UnsupportedBtf(name))?;
-        let Offset::ByteOffset(offset) = field.offset() else {
-            return Err(UnsupportedBtf(name).into());
-        };
-        let valid_type = if index == TASK_GROUP_LEADER {
-            points_to(&info, field.tid(), task_id)
+        let (ty, offset) = btf.member(task, name)?;
+        let valid = if index == TASK_GROUP_LEADER {
+            btf.pointee(ty.id)?.id == task.id
         } else {
-            integer(&info, field.tid(), size, signed, false)
+            integer(ty, size, u32::from(signed))
         };
-        if members.next().is_some()
-            || !valid_type
-            || u64::from(offset) % u64::try_from(size)? != 0
-            || usize::try_from(offset)?
-                .checked_add(size)
-                .is_none_or(|end| end > *task.size())
-        {
-            return Err(UnsupportedBtf(name).into());
+        if !valid || offset % size != 0 {
+            return Err(UnsupportedBtf(name));
         }
         offsets[index] = u64::from(offset);
     }
-    offsets[TASK_CPU] = wake_cpu_offset(&info, task)?;
-    prototype(
-        &info,
-        "btf_trace_sched_switch",
-        task_id,
-        &[
-            Parameter::Boolean,
-            Parameter::Task,
-            Parameter::Task,
-            Parameter::State,
-        ],
-    )?;
-    prototype(
-        &info,
-        "btf_trace_sched_process_fork",
-        task_id,
-        &[Parameter::Task, Parameter::Task],
-    )?;
-    for name in [
-        "btf_trace_sched_process_exit",
-        "btf_trace_sched_wakeup",
-        "btf_trace_sched_wakeup_new",
-        "btf_trace_sched_waking",
-    ] {
-        prototype(&info, name, task_id, &[Parameter::Task])?;
+
+    // arm64 Linux 6.6 task_cpu(p) reads p->thread_info.cpu, including at sched_waking.
+    let (thread, base) = btf.member(task, "thread_info")?;
+    if thread.kind != 4 || !btf.named(thread.name, "thread_info") {
+        return Err(UnsupportedBtf("thread_info type"));
     }
+    let (cpu, offset) = btf.member(thread, "cpu")?;
+    let combined = u64::from(base) + u64::from(offset);
+    if !integer(cpu, 4, 0) || combined % 4 != 0 {
+        return Err(UnsupportedBtf("thread_info.cpu type or alignment"));
+    }
+    offsets[TASK_CPU] = combined;
     Ok(offsets)
 }
 

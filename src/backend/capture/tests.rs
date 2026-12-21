@@ -34,7 +34,7 @@ fn support_attachment_keeps_capture_disabled_through_a_known_workload() -> Resul
     let mut capture = Capture::attached(&config()?, epoch())?;
     assert_eq!(capture.links.len(), HOOKS.len());
     assert!(capture.bootstrap.is_none());
-    let enabled = Array::<_, u64>::try_from(capture.bpf.map("SESSION_EPOCH").unwrap())?;
+    let enabled = Array::<_, u64>::try_from(capture.bpf.map(EPOCH_MAP).unwrap())?;
     assert_eq!(enabled.get(&0, 0)?, 0);
     thread::spawn(workload).join().unwrap();
     assert_eq!(
@@ -455,7 +455,7 @@ fn nested_wakeups_keep_target_loss_fail_closed_and_filter_unrelated_tasks()
             Case::Unanchored => {}
             Case::Unreadable => {
                 let mut offsets = Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
-                    capture.bpf.map_mut("TASK_OFFSETS").unwrap(),
+                    capture.bpf.map_mut(OFFSET_MAP).unwrap(),
                 )?;
                 let mut invalid = offsets.get(&0, 0)?;
                 invalid[voir_wire::TASK_TGID] = u64::MAX;
@@ -470,7 +470,7 @@ fn nested_wakeups_keep_target_loss_fail_closed_and_filter_unrelated_tasks()
                     .insert(&0, &start, 0)?;
             }
             Case::Other => {
-                Array::<_, u32>::try_from(capture.bpf.map_mut("TARGET_TGID").unwrap())?.set(
+                Array::<_, u32>::try_from(capture.bpf.map_mut(TGID_MAP).unwrap())?.set(
                     0,
                     &u32::MAX,
                     0,
@@ -525,9 +525,8 @@ fn final_health_rejects_failed_wakes_with_no_delivered_or_following_record()
     let baseline = descriptors()?;
     let mappings = ring_mappings()?;
     let mut capture = Capture::prepared(&config()?, epoch())?;
-    let mut offsets = Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(
-        capture.bpf.map_mut("TASK_OFFSETS").unwrap(),
-    )?;
+    let mut offsets =
+        Array::<_, [u64; TASK_OFFSET_COUNT]>::try_from(capture.bpf.map_mut(OFFSET_MAP).unwrap())?;
     let mut invalid = offsets.get(&0, 0)?;
     invalid[voir_wire::TASK_CPU] = u64::MAX;
     offsets.set(0, &invalid, 0)?;
@@ -642,7 +641,7 @@ fn stop_still_detaches_every_hook_when_disabling_the_epoch_fails() -> Result<(),
     let baseline = descriptors()?;
     let mappings = ring_mappings()?;
     let mut capture = Capture::open(&config()?, epoch())?;
-    let epoch_map = capture.bpf.take_map("SESSION_EPOCH").unwrap();
+    let epoch_map = capture.bpf.take_map(EPOCH_MAP).unwrap();
     let error = capture.stop().unwrap_err();
     assert_eq!(error.operation, Operation::Configure("SESSION_EPOCH"));
     let before = capture.health()?;

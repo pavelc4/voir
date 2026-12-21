@@ -15,7 +15,7 @@ exclude = ["ebpf"]
 
 [features]
 default = ["ebpf"]
-ebpf = ["dep:aya", "dep:btfparse"]
+ebpf = ["dep:aya"]
 
 [dependencies]
 voir-wire = { version = "0.1.0", path = "crates/voir-wire" }
@@ -35,7 +35,6 @@ mio = { version = "1.2.6", default-features = false, features = ["os-poll", "os-
 
 [target.'cfg(all(target_os = "android", target_arch = "aarch64", target_endian = "little"))'.dependencies]
 aya = { version = "0.16.0", default-features = false, optional = true }
-btfparse = { version = "1.3.9", default-features = false, optional = true }
 
 [target.aarch64-linux-android.dependencies]
 libc = { version = "0.2.191", default-features = false }
@@ -48,5 +47,4 @@ libc = { version = "0.2.191", default-features = false }
 object = { version = "0.41.1", default-features = false, features = ["read_core", "elf", "std"] }
 
 [dev-dependencies]
-btfparse = { version = "1.3.9", default-features = false }
 object = { version = "0.41.1", default-features = false, features = ["read_core", "elf", "std", "write_std"] }

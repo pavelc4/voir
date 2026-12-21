@@ -191,6 +191,9 @@ impl Capture {
     fn attached(config: &SessionConfig, epoch: NonZeroU64) -> Result<Self, BackendError> {
         let mut capture = Self::prepared(config, epoch)?;
         for (name, hook) in HOOKS {
+            if hook == "sched_waking" && !config.include_waking() {
+                continue;
+            }
             capture.attach(name, hook)?;
         }
         Ok(capture)

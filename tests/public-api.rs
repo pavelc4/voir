@@ -87,6 +87,8 @@ fn consumer_can_configure_limits_and_match_validation_errors() {
     assert_eq!(config.retention(), Duration::from_millis(500));
     assert_eq!(config.max_pending_records(), 32);
     assert_eq!(config.max_retained_intervals(), 64);
+    assert!(!config.include_waking());
+    assert!(config.with_waking(true).include_waking());
 
     let cases = [
         (

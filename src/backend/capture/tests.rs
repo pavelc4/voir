@@ -33,7 +33,7 @@ fn support_attachment_keeps_capture_disabled_through_a_known_workload() -> Resul
     let baseline = descriptors()?;
     let mappings = ring_mappings()?;
     let mut capture = Capture::attached(&config()?, epoch())?;
-    assert_eq!(capture.links.len(), HOOKS.len());
+    assert_eq!(capture.links.len(), HOOKS.len() - 1);
     assert!(capture.bootstrap.is_none());
     let enabled = Array::<_, u64>::try_from(capture.bpf.map(EPOCH_MAP).unwrap())?;
     assert_eq!(enabled.get(&0, 0)?, 0);
@@ -99,7 +99,7 @@ fn production_capture_drains_in_bounded_batches_then_stops_and_releases_resource
 -> Result<(), Box<dyn Error>> {
     let baseline = descriptors()?;
     let mappings = ring_mappings()?;
-    let mut capture = Capture::open(&config()?, epoch())?;
+    let mut capture = Capture::open(&config()?.with_waking(true), epoch())?;
     let (tid, ticks) = thread::spawn(workload).join().unwrap();
     capture.stop()?;
     let before_drain = capture.health()?;
@@ -579,7 +579,7 @@ fn dropping_live_capture_detaches_and_missing_health_maps_return_typed_errors()
 -> Result<(), Box<dyn Error>> {
     let baseline = descriptors()?;
     let mappings = ring_mappings()?;
-    let mut capture = Capture::open(&config()?, epoch())?;
+    let mut capture = Capture::open(&config()?.with_waking(true), epoch())?;
     let stats = PerCpuArray::<_, [u64; PER_CPU_STATE_COUNT]>::try_from(
         capture.bpf.take_map("SCHED_STATS").unwrap(),
     )?;
@@ -641,7 +641,7 @@ fn invalid_objects_preserve_the_loader_error_without_resources() -> Result<(), B
 fn stop_still_detaches_every_hook_when_disabling_the_epoch_fails() -> Result<(), Box<dyn Error>> {
     let baseline = descriptors()?;
     let mappings = ring_mappings()?;
-    let mut capture = Capture::open(&config()?, epoch())?;
+    let mut capture = Capture::open(&config()?.with_waking(true), epoch())?;
     let epoch_map = capture.bpf.take_map(EPOCH_MAP).unwrap();
     let error = capture.stop().unwrap_err();
     assert_eq!(error.operation, Operation::Configure("SESSION_EPOCH"));

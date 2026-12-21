@@ -16,6 +16,8 @@ fn new_preserves_target_and_sets_initial_limits() {
     assert_eq!(config.retention(), Duration::from_secs(2));
     assert_eq!(config.max_pending_records(), 4096);
     assert_eq!(config.max_retained_intervals(), 8192);
+    assert!(!config.include_waking());
+    assert!(config.with_waking(true).include_waking());
 }
 
 #[test]

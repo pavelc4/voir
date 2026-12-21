@@ -17,6 +17,7 @@ pub struct SessionConfig {
     retention: Duration,
     max_pending_records: usize,
     max_retained_intervals: usize,
+    include_waking: bool,
 }
 
 impl SessionConfig {
@@ -30,6 +31,7 @@ impl SessionConfig {
             retention: Duration::from_secs(2),
             max_pending_records: 4096,
             max_retained_intervals: 8192,
+            include_waking: false,
         }
     }
 
@@ -100,6 +102,22 @@ impl SessionConfig {
         }
         self.max_retained_intervals = limit;
         Ok(self)
+    }
+
+    /// Controls whether the `sched_waking` raw tracepoint is attached.
+    ///
+    /// Disabled by default to avoid its overhead; scheduler state transitions
+    /// rely on `sched_wakeup`, `sched_wakeup_new`, and `sched_switch`.
+    #[must_use]
+    pub const fn with_waking(mut self, enabled: bool) -> Self {
+        self.include_waking = enabled;
+        self
+    }
+
+    /// Returns whether `sched_waking` attachment is enabled.
+    #[must_use]
+    pub const fn include_waking(&self) -> bool {
+        self.include_waking
     }
 
     /// Returns the selected process target.
